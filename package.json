@@ -2,6 +2,14 @@
   "name": "sqlglot-typescript",
   "version": "0.1.0",
   "description": "Parse, transform and transpile SQL, trace column lineage and build queries in TypeScript.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lakehouse-Typescript/sqlglot-typescript.git"
+  },
+  "homepage": "https://github.com/Lakehouse-Typescript/sqlglot-typescript",
+  "bugs": {
+    "url": "https://github.com/Lakehouse-Typescript/sqlglot-typescript/issues"
+  },
   "keywords": [
     "sql",
     "sqlglot",
