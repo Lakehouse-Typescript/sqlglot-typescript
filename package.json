@@ -1,0 +1,72 @@
+{
+  "name": "sqlglot-typescript",
+  "version": "0.1.0",
+  "description": "Parse, transform and transpile SQL, trace column lineage and build queries in TypeScript.",
+  "keywords": [
+    "sql",
+    "sqlglot",
+    "parser",
+    "transpiler",
+    "lineage",
+    "typescript"
+  ],
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.15"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./expressions": {
+      "types": "./dist/expressions.d.ts",
+      "default": "./dist/expressions.js"
+    },
+    "./executor": {
+      "types": "./dist/executor.d.ts",
+      "default": "./dist/executor.js"
+    },
+    "./errors": {
+      "types": "./dist/errors.d.ts",
+      "default": "./dist/errors.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "sqlglot-typescript": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "docs",
+    "LICENSE",
+    "LICENSE-SQLGLOT",
+    "NOTICE",
+    "FEATURES.md",
+    "examples",
+    "scripts/parity.mjs",
+    "scripts/repositories.mjs",
+    "scripts/engines.mjs"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "test:parity": "npm run build && node scripts/parity.mjs",
+    "test:package": "node scripts/package.mjs",
+    "prepack": "npm run build",
+    "test:repos": "npm run build && node scripts/repositories.mjs",
+    "format": "prettier --write src scripts test/*.mjs examples",
+    "format:check": "prettier --check src scripts test/*.mjs examples",
+    "example": "npm run build && node examples/orders.mjs",
+    "test:engines": "npm run build && node scripts/engines.mjs"
+  },
+  "devDependencies": {
+    "@types/node": ">=22.15.0",
+    "prettier": ">=3.0.0",
+    "typescript": ">=5.5.0"
+  }
+}

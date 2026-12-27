@@ -1,0 +1,832 @@
+import * as e from './expressions.js';
+import { Dialect, type DialectInput, type GenerateOptions } from './dialects.js';
+import { UnsupportedError } from './errors.js';
+import { precedence, binaryNames } from './operators.js';
+import { annotateTypes } from './types.js';
+import { qualify } from './optimizer.js';
+import { eliminateQualify } from './qualify-filter.js';
+import { formatTime, typeName } from './transforms.js';
+
+export function generate(expression: e.Expression, options: GenerateOptions | DialectInput = {}): string {
+  const generator = new Generator(options);
+  const schema = generator.options.schema;
+  if (
+    schema &&
+    !generator.dialect.supportsQualify &&
+    (expression instanceof e.Query || expression instanceof e.Create || expression instanceof e.Insert) &&
+    expression
+      .findAll(e.Select)
+      .some((select) => select.args.qualify && select.expressions.some((item) => item.isStar))
+  ) {
+    expression = qualify(expression, { schema, validate: false });
+  }
+  return generator.generate(schema ? annotateTypes(expression, { schema }) : expression);
+}
+function spaced(...parts: (string | undefined | false)[]): string {
+  return parts.filter(Boolean).join(' ');
+}
+function comment(value: string): string {
+  if (value.includes('\n')) return '/*' + value + '*/';
+  if (value.startsWith('+')) return '/*' + value.trimEnd() + ' */';
+  return '/* ' + value.trim().replaceAll('*/', '* /') + ' */';
+}
+
+export class Generator {
+  readonly dialect: Dialect;
+  readonly options: GenerateOptions;
+  private readonly nl: string;
+  private readonly indent: string;
+  constructor(options: GenerateOptions | DialectInput = {}) {
+    this.options = typeof options === 'string' || options instanceof Dialect ? { dialect: options } : options;
+    this.dialect = Dialect.get(this.options.write ?? this.options.dialect);
+    this.nl = this.options.pretty ? '\n' : ' ';
+    const width = this.options.indent ?? 2;
+    if (!Number.isInteger(width) || width < 0 || width > 128)
+      throw new RangeError('indent must be an integer between 0 and 128');
+    this.indent = ' '.repeat(width);
+  }
+  private unsupported(message: string): void {
+    const level = this.options.unsupportedLevel ?? 'warn';
+    if (level === 'raise' || level === 'immediate') throw new UnsupportedError(message);
+    if (level === 'warn') (this.options.onWarning ?? console.warn)(message);
+  }
+  private pad(sql: string): string {
+    // Indent SQL layout while keeping embedded newlines in values and comments intact.
+    return (
+      this.indent +
+      sql.replace(/\/\*[\s\S]*?\*\/|'(?:''|\\.|[^'\\])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\n/g, (part) =>
+        part === '\n' ? '\n' + this.indent : part,
+      )
+    );
+  }
+  private arguments(args: string[], force = false): string {
+    const flat = args.join(', ');
+    return this.options.pretty && (force || flat.length > 80 || flat.includes('\n'))
+      ? this.block(args.join(',\n'))
+      : '(' + flat + ')';
+  }
+  private block(sql: string): string {
+    return this.options.pretty ? '(\n' + this.pad(sql) + '\n)' : '(' + sql + ')';
+  }
+  private clause(name: string, sql: string): string {
+    return name + (this.options.pretty ? '\n' + this.pad(sql) : ' ' + sql);
+  }
+  private join(nodes: e.Expression[], sep = ', '): string {
+    return nodes.map((node) => this.generate(node)).join(sep);
+  }
+  private string(value: string): string {
+    const s = this.dialect.backslash
+      ? value.replaceAll('\\', '\\\\').replaceAll('\n', '\\n').replaceAll('\r', '\\r')
+      : value;
+    const escaped = this.dialect.is('spark', 'spark2', 'hive', 'databricks', 'bigquery') ? "\\'" : "''";
+    return "'" + s.replaceAll("'", escaped) + "'";
+  }
+  private quoted(value: string): string {
+    const { quote, close } = this.dialect;
+    return quote + value.replaceAll(close, close + close) + close;
+  }
+  generate(node: e.Expression): string {
+    let sql = this.render(node);
+    if (node.args.apply && !(node instanceof e.Star))
+      sql += ' APPLY(' + this.generate(node.child('apply')!) + ')';
+    if (node.args.nulls) sql += ' ' + node.text('nulls') + ' NULLS';
+    if (node.args.direction && !(node instanceof e.Fetch)) sql += ' ' + node.text('direction');
+    if (node.args.with) sql = this.generate(node.child('with')!) + this.nl + sql;
+    if (node.list('returning').length) sql += this.nl + 'RETURNING ' + this.join(node.list('returning'));
+    if (this.options.comments !== false && node.comments.length) {
+      const hints = node.comments.filter((c) => c.startsWith('+'));
+      if (node instanceof e.Select && hints.length)
+        sql = sql.replace(/^SELECT/, () => 'SELECT ' + hints.map(comment).join(' '));
+      const comments = node.comments
+        .filter((c) => !(node instanceof e.Select && c.startsWith('+')))
+        .map(comment)
+        .join(' ');
+      if (comments)
+        sql =
+          node instanceof e.Order ||
+          node instanceof e.Join ||
+          node instanceof e.Group ||
+          node instanceof e.Having ||
+          node instanceof e.With ||
+          node instanceof e.Select ||
+          node instanceof e.Insert ||
+          node instanceof e.Update ||
+          node instanceof e.Delete ||
+          node instanceof e.Create ||
+          node instanceof e.Command
+            ? comments + this.nl + sql
+            : sql + ' ' + comments;
+    }
+    return sql;
+  }
+  private render(n: e.Expression): string {
+    const d = this.dialect;
+    const a = n.args;
+    const get = (k: string) => (n.child(k) ? this.generate(n.child(k)!) : '');
+    const list = (k = 'expressions', sep?: string) => this.join(n.list(k), sep);
+    const body = () => get('this');
+    if (n instanceof e.Identifier) {
+      const name = this.options.normalize && !n.quoted ? n.name.toLowerCase() : n.name;
+      return n.quoted || this.options.identify ? this.quoted(name) : name;
+    }
+    if (n instanceof e.Literal && a.prefix === 'R') return this.string(n.name);
+    if (n instanceof e.Literal) return n.isString ? n.text('prefix') + this.string(n.name) : n.name;
+    if (n instanceof e.Var) {
+      if (a.opaque && a.read !== d.name && !d.is('generic'))
+        this.unsupported('Preserving vendor-specific SQL clause for ' + d.name);
+      return n.name;
+    }
+    if (n instanceof e.Placeholder) return n.name;
+    if (n instanceof e.Parameter)
+      return a.type ? '{' + body() + ': ' + get('type') + '}' : n.text('prefix') + body();
+    if (n instanceof e.Null) return 'NULL';
+    if (n instanceof e.BooleanLiteral) return a.this ? 'TRUE' : 'FALSE';
+    if (n instanceof e.Star) {
+      if (n.args.apply) return '* APPLY(' + get('apply') + ')';
+      const except = d.is('duckdb', 'snowflake') ? 'EXCLUDE' : 'EXCEPT';
+      return (
+        '*' +
+        ['except', 'replace', 'rename']
+          .map((k) =>
+            a[k] ? this.nl + (k === 'except' ? except : k.toUpperCase()) + ' (' + list(k) + ')' : '',
+          )
+          .join('')
+      );
+    }
+    if (n instanceof e.Column) return this.join(n.parts, '.');
+    if (n instanceof e.Table || n instanceof e.Subquery) {
+      const path =
+        n instanceof e.Subquery
+          ? this.block(body())
+          : d.is('bigquery') && n.parts.every((p) => p instanceof e.Identifier && p.quoted)
+            ? this.quoted(n.parts.map((p) => p.name).join('.'))
+            : this.join(n.parts, '.');
+      let version = '';
+      if (a.version) {
+        const prefix = d.is('spark', 'spark2', 'databricks') && a.versionKind !== 'SYSTEM_TIME' ? '' : 'FOR ';
+        version = prefix + n.text('versionKind') + ' AS OF ' + get('version');
+      }
+      let sql = spaced(
+        !!a.lateral && 'LATERAL',
+        path,
+        version,
+        !!a.final && 'FINAL',
+        !!a.ordinality && 'WITH ORDINALITY',
+        !!a.alias && (d.is('oracle') ? '' : 'AS ') + get('alias'),
+        get('sample'),
+        list('pivots', ' '),
+        !!a.match && 'MATCH_RECOGNIZE (' + get('match') + ')',
+      );
+      if (n instanceof e.Subquery) sql = this.modifiers(n, sql);
+      return sql;
+    }
+    if (n instanceof e.TableAlias) return body() + (a.columns ? '(' + list('columns') + ')' : '');
+    if (n instanceof e.Alias) return body() + (a.alias ? ' AS ' + get('alias') : '');
+    if (n instanceof e.Query) return this.query(n);
+    if (n instanceof e.From) return a.from ? this.sources(n) : body();
+    if (n instanceof e.Join) {
+      const join = a.this ? spaced(n.text('kind'), a.straight ? 'STRAIGHT_JOIN' : 'JOIN', body()) : '';
+      if (a.expressions) return n.text('kind') + ' JOIN ' + list();
+      let sql = join;
+      if (a.nested) {
+        const nested = list('nested', this.nl);
+        sql += this.nl + (this.options.pretty ? this.pad(nested) : nested);
+      }
+      if (a.on) sql += this.options.pretty ? '\n' + this.pad('ON ' + get('on')) : ' ON ' + get('on');
+      if (a.using) sql += (this.options.pretty ? '\n' + this.indent : ' ') + 'USING (' + list('using') + ')';
+      return sql;
+    }
+    if (n instanceof e.Lateral)
+      return (
+        spaced('LATERAL VIEW', !!a.outer && 'OUTER') +
+        this.nl +
+        spaced(body(), get('alias'), !!a.columns && 'AS ' + list('columns'))
+      );
+    if (n instanceof e.Pivot)
+      return spaced(
+        n.text('name') + '(' + list() + ' FOR ' + get('field') + ' IN (' + list('values') + '))',
+        !!a.alias && 'AS ' + get('alias'),
+      );
+    if (n instanceof e.Sample && a.amount) {
+      const sample = d.is('clickhouse') ? 'SAMPLE ' + get('amount') : 'TABLESAMPLE (' + get('amount') + ')';
+      return spaced(sample, !!a.offset && 'OFFSET ' + get('offset'));
+    }
+    if (n instanceof e.Sample) return spaced('TABLESAMPLE', get('method'), '(' + get('options') + ')');
+    if (n instanceof e.With) return spaced('WITH', !!a.recursive && 'RECURSIVE', list());
+    if (n instanceof e.CTE) return spaced(get('alias'), 'AS', n.text('mode'), this.block(body()));
+    if (n instanceof e.Where || n instanceof e.Having || n instanceof e.Qualify)
+      return this.clause(n.key.toUpperCase(), body());
+    if (n instanceof e.Group || n instanceof e.Order) {
+      const key =
+        (n.argKey === 'sort' ? 'SORT' : n.key.toUpperCase()) + ' BY' + (a.distinct ? ' DISTINCT' : '');
+      if (n instanceof e.Group && n.expressions.length === 1 && n.expressions[0] instanceof e.Var)
+        return key + ' ' + list();
+      if (n.parent instanceof e.WindowSpec || n.parent instanceof e.WithinGroup || n.parent instanceof e.Func)
+        return key + ' ' + list();
+      const extra = a.extra
+        ? (this.dialect.is('spark', 'spark2', 'hive', 'databricks') ? ' ' : ', ') + get('extra')
+        : '';
+      return (
+        this.clause(key, list('expressions', ',' + this.nl)) +
+        extra +
+        (a.modifier ? ' WITH ' + n.text('modifier') : '')
+      );
+    }
+    if (n instanceof e.Ordered && a.fill) {
+      const plain = n.copy().set('fill', undefined);
+      let value = this.generate(plain) + ' WITH FILL';
+      const fill = n.child('fill')!;
+      for (const key of ['FROM', 'TO', 'STEP', 'STALENESS'])
+        if (fill.child(key)) value += ' ' + key + ' ' + this.generate(fill.child(key)!);
+      return value;
+    }
+    if (n instanceof e.Ordered) {
+      const desc = !!a.desc;
+      const sql = body();
+      const ordered = sql + (desc ? ' DESC' : a.asc ? ' ASC' : '');
+      const first = d.nulls === 'small' ? !desc : d.nulls === 'large' && desc;
+      if (a.nullsFirst === undefined || first === a.nullsFirst) return ordered;
+      if (d.is('mysql', 'tsql', 'fabric')) {
+        let item = sql;
+        if (n.this instanceof e.Column && !n.this.table && n.parent?.parent instanceof e.Select) {
+          const match = n.parent.parent.expressions.find(
+            (v) => v.alias && v.alias.toLowerCase() === n.name.toLowerCase(),
+          );
+          if (match?.this instanceof e.Expression) item = this.generate(match.this);
+        }
+        return (
+          'CASE WHEN ' +
+          item +
+          ' IS NULL THEN 1 ELSE 0 END' +
+          (desc ? ' DESC' : '') +
+          ', ' +
+          item +
+          (desc ? ' DESC' : a.asc ? ' ASC' : '')
+        );
+      }
+      return ordered + (a.nullsFirst ? ' NULLS FIRST' : ' NULLS LAST');
+    }
+    if (n instanceof e.Limit || n instanceof e.Offset)
+      return spaced(
+        n.key.toUpperCase(),
+        get('expression'),
+        !!a.ties && 'WITH TIES',
+        !!a.by && 'BY ' + list('by'),
+      );
+    if (n instanceof e.Fetch)
+      return spaced(
+        'FETCH',
+        n.text('direction'),
+        get('expression'),
+        !!a.percent && 'PERCENT',
+        'ROWS',
+        a.ties ? 'WITH TIES' : 'ONLY',
+      );
+    if (n instanceof e.Block) return list('expressions', '; ');
+    if (n instanceof e.Tuple && a.trailing) return '(' + list() + ',)';
+    if (n instanceof e.Tuple) return this.arguments(n.expressions.map((v) => this.generate(v)));
+    if (n instanceof e.Paren)
+      return n.this instanceof e.And || n.this instanceof e.Or ? this.block(body()) : '(' + body() + ')';
+    if (n instanceof e.Dot) return body() + '.' + get('expression');
+    if (n instanceof e.Lambda) return body() + ' -> ' + get('expression');
+    if (n instanceof e.Slice) return body() + ':' + get('expression');
+    if (n instanceof e.Bracket) return this.bracket(n);
+    if (n instanceof e.ArrayExpr && a.dictionary) return (a.map ? 'MAP ' : '') + '{' + list() + '}';
+    if (n instanceof e.ArrayExpr) {
+      const items = spaced(list(), get('order'), get('limit'));
+      if (a.map) return 'MAP[' + items + ']';
+      if (d.is('bigquery', 'duckdb', 'snowflake', 'clickhouse')) return '[' + items + ']';
+      if (d.is('postgres', 'trino', 'presto', 'athena')) return 'ARRAY[' + items + ']';
+      if (d.is('mysql', 'sqlite', 'tsql'))
+        this.unsupported('Array literals require a translation for ' + d.name);
+      return 'ARRAY' + this.arguments(n.expressions.map((v) => this.generate(v)));
+    }
+    if (n instanceof e.Binary) return this.binary(n);
+    if (n instanceof e.Between) return body() + ' BETWEEN ' + get('low') + ' AND ' + get('high');
+    if (n instanceof e.In)
+      return (
+        body() +
+        ' IN ' +
+        (a.query
+          ? this.block(get('query'))
+          : a.unnest
+            ? get('unnest')
+            : a.table
+              ? get('table')
+              : '(' + list() + ')')
+      );
+    if (n instanceof e.Not)
+      return d.is('clickhouse') && n.this instanceof e.Binary
+        ? 'NOT (' + body() + ')'
+        : 'NOT ' + this.operand(n.child('this')!, 5);
+    if (n instanceof e.Neg)
+      return (n.this instanceof e.Neg ? '- ' : '-') + this.operand(n.child('this')!, 12);
+    if (n instanceof e.Exists) return 'EXISTS' + this.block(body());
+    if (n instanceof e.Unary) return n.text('op') + this.operand(n.child('this')!, 12);
+    if (n instanceof e.Case) {
+      const lines = [
+        spaced('CASE', body()),
+        ...n
+          .list('ifs')
+          .map((b) => 'WHEN ' + this.generate(b.child('this')!) + ' THEN ' + this.generate(b.child('true')!)),
+      ];
+      if (a.default) lines.push('ELSE ' + get('default'));
+      lines.push('END');
+      if (this.options.pretty && lines.join(' ').length > 80) {
+        const bodyLines = n
+          .list('ifs')
+          .flatMap((b) => [
+            'WHEN ' + this.generate(b.child('this')!),
+            'THEN ' + this.generate(b.child('true')!),
+          ]);
+        if (a.default) bodyLines.push('ELSE ' + get('default'));
+        return lines[0] + '\n' + this.pad(bodyLines.join('\n')) + '\nEND';
+      }
+      return lines.join(' ');
+    }
+    if (n instanceof e.Window) return body() + (a.definition ? ' AS ' : ' OVER ') + get('spec');
+    if (n instanceof e.WindowSpec)
+      return (
+        '(' +
+        spaced(
+          get('alias'),
+          !!a.partitionBy && spaced('PARTITION BY', !!a.excluding && 'EXCLUDING', list('partitionBy')),
+          get('order'),
+          n.text('kind'),
+          !!a.end && 'BETWEEN',
+          get('start'),
+          !!a.end && 'AND ' + get('end'),
+          !!a.exclude && 'EXCLUDE ' + get('exclude'),
+        ) +
+        ')'
+      );
+    if (n instanceof e.WithinGroup) return body() + ' WITHIN GROUP (' + get('expression') + ')';
+    if (n instanceof e.Filter) {
+      if (
+        d.is('bigquery', 'mysql', 'tsql', 'fabric', 'snowflake') &&
+        n.this instanceof e.AggFunc &&
+        n.this.expressions.length === 1
+      ) {
+        const arg = n.this.expressions[0]!;
+        const condition = get('expression');
+        if (n.this instanceof e.Count && arg.isStar && d.is('bigquery', 'snowflake'))
+          return (d.is('bigquery') ? 'COUNTIF(' : 'COUNT_IF(') + condition + ')';
+        const value = arg.isStar ? '1' : this.generate(arg);
+        const wrapped = d.is('bigquery', 'mysql')
+          ? 'IF(' + condition + ', ' + value + ', NULL)'
+          : 'CASE WHEN ' + condition + ' THEN ' + value + ' END';
+        const name = n.this instanceof e.Count && d.is('tsql', 'fabric') ? 'COUNT_BIG' : n.this.sqlName;
+        return name + '(' + (n.this.args.distinct ? 'DISTINCT ' : '') + wrapped + ')';
+      }
+      return body() + ' FILTER(WHERE ' + get('expression') + ')';
+    }
+    if (n instanceof e.Cast) {
+      let name = 'CAST';
+      if (
+        n instanceof e.TryCast ||
+        (n.args.permissive &&
+          d.is('duckdb', 'tsql', 'fabric', 'trino', 'presto', 'athena', 'bigquery', 'databricks'))
+      ) {
+        if (d.is('bigquery')) name = 'SAFE_CAST';
+        else if (d.is('postgres', 'mysql', 'sqlite', 'oracle'))
+          this.unsupported('TRY_CAST may raise a conversion error in ' + d.name);
+        else name = 'TRY_CAST';
+      }
+      return name + '(' + body() + ' AS ' + get('to') + (a.format ? ' FORMAT ' + get('format') : '') + ')';
+    }
+    if (n instanceof e.DataType) return this.dataType(n);
+    if (n instanceof e.Interval) {
+      const unit = n.text('unit');
+      if (d.is('postgres', 'redshift') && n.this instanceof e.Literal && unit)
+        return 'INTERVAL ' + this.string(n.name + ' ' + unit);
+      return spaced('INTERVAL', body(), unit, get('unitExpr'));
+    }
+    if (n instanceof e.Func) return this.call(n);
+    if (n instanceof e.ColumnDef) return spaced(body(), get('kind'), get('constraints'));
+    if (n instanceof e.Command) return spaced(n.text('name'), body());
+    return this.write(n);
+  }
+  private sources(n: e.Expression): string {
+    let sql = n.child('from') ? this.generate(n.child('from')!) : '';
+    for (const join of n.list('joins')) {
+      if (join.args.comma) sql += ', ' + this.generate(join.child('this')!);
+      else sql += this.nl + this.generate(join);
+    }
+    return sql;
+  }
+  private query(n: e.Query): string {
+    const a = n.args;
+    let sql: string;
+    if (n instanceof e.Select) {
+      if (a.qualify && !this.dialect.supportsQualify) {
+        return this.query(eliminateQualify(n, (reason) => this.unsupported(reason)));
+      }
+      const limit = n.child('limit');
+      const top =
+        limit && this.dialect.is('tsql', 'fabric') && !a.offset
+          ? spaced(
+              'TOP',
+              this.generate(limit.expression!),
+              !!limit.args.percent && 'PERCENT',
+              !!limit.args.ties && 'WITH TIES',
+            )
+          : '';
+      if (limit && !top && (limit.args.percent || limit.args.ties))
+        this.unsupported('TOP PERCENT or WITH TIES requires a compatible output dialect');
+      const head = spaced(
+        'SELECT',
+        !!a.distinct && 'DISTINCT',
+        !!a.distinctOn && 'ON (' + this.join(n.list('distinctOn')) + ')',
+        top,
+      );
+      const nameOutputs =
+        this.dialect.is('tsql', 'fabric') && (n.parent instanceof e.CTE || n.parent instanceof e.Subquery);
+      const items = n.expressions.map((item, i) => {
+        const value = this.generate(item);
+        if (!nameOutputs || item.alias || item.isStar) return value;
+        const name =
+          item instanceof e.Column && item.this instanceof e.Identifier
+            ? item.this
+            : e.toIdentifier('_col_' + i);
+        return value + ' AS ' + this.generate(name);
+      });
+      sql = this.clause(head, items.join(',' + this.nl));
+      if (a.into) sql += this.nl + 'INTO ' + this.generate(n.child('into')!);
+      if (a.from) sql += this.nl + 'FROM ' + this.sources(n);
+      if (n.child('prewhere')) sql += this.nl + 'PREWHERE ' + this.generate(n.child('prewhere')!);
+      for (const key of ['where', 'group', 'having', 'qualify', 'sort']) {
+        if (n.child(key)) sql += this.nl + this.generate(n.child(key)!);
+      }
+      if (n.child('connect')) sql += this.nl + 'CONNECT BY ' + this.generate(n.child('connect')!);
+      if (a.windows) sql += this.nl + 'WINDOW ' + this.join(n.list('windows'));
+    } else if (n instanceof e.Values) {
+      sql = this.clause('VALUES', this.join(n.expressions, ',' + this.nl));
+      if (n.child('alias')) sql = this.block(sql) + ' AS ' + this.generate(n.child('alias')!);
+    } else {
+      const op = spaced(n.key.toUpperCase(), a.distinct === false && 'ALL', !!a.byName && 'BY NAME');
+      const equalPrecedence = this.dialect.is('sqlite', 'oracle');
+      const operand = (node: e.Expression, right: boolean) => {
+        const compound = node instanceof e.Union || node instanceof e.Intersect || node instanceof e.Except;
+        const group =
+          compound &&
+          (right || (!equalPrecedence && n instanceof e.Intersect && !(node instanceof e.Intersect)));
+        const rendered = this.generate(node);
+        if (this.dialect.is('sqlite') && node instanceof e.Subquery) return 'SELECT * FROM ' + rendered;
+        if (!group) return rendered;
+        return (this.dialect.is('sqlite') ? 'SELECT * FROM ' : '') + this.block(rendered);
+      };
+      sql = operand(n.child('this')!, false) + this.nl + op + this.nl + operand(n.expression!, true);
+    }
+    return this.modifiers(n, sql);
+  }
+  private modifiers(n: e.Query, sql: string): string {
+    const order = n.child('order'),
+      limit = n.child('limit'),
+      offset = n.child('offset'),
+      fetch = n.child('fetch');
+    const tsql = this.dialect.is('tsql', 'fabric');
+    if (order) sql += this.nl + this.generate(order);
+    if (n.args.interpolate) sql += ' INTERPOLATE (' + this.join(n.list('interpolate')) + ')';
+    if (n.child('limitBy')) sql += this.nl + this.generate(n.child('limitBy')!);
+    if (tsql && (offset || (limit && !(n instanceof e.Select)))) {
+      if (!order) sql += this.nl + 'ORDER BY (SELECT NULL)';
+      sql += this.nl + (offset ? this.generate(offset) : 'OFFSET 0') + ' ROWS';
+      if (limit) sql += this.nl + 'FETCH NEXT ' + this.generate(limit.expression!) + ' ROWS ONLY';
+    } else if (this.dialect.is('oracle')) {
+      if (offset) sql += this.nl + this.generate(offset) + ' ROWS';
+      if (limit) sql += this.nl + 'FETCH FIRST ' + this.generate(limit.expression!) + ' ROWS ONLY';
+    } else {
+      const items = this.dialect.is('presto', 'trino', 'athena')
+        ? [offset, limit]
+        : [tsql ? undefined : limit, offset];
+      for (const item of items) if (item) sql += this.nl + this.generate(item);
+    }
+    if (fetch) sql += this.nl + this.generate(fetch);
+    if (n.args.settings) sql += this.nl + 'SETTINGS ' + this.join(n.list('settings'));
+    if (n.child('format')) sql += this.nl + 'FORMAT ' + this.generate(n.child('format')!);
+    if (n.child('lock')) sql += this.nl + 'FOR ' + this.generate(n.child('lock')!);
+    return sql;
+  }
+  private operand(n: e.Expression, min: number): string {
+    const sql = this.generate(n);
+    const power =
+      n instanceof e.Binary
+        ? precedence.get(n.text('op') || binaryNames[n.key]!)
+        : n instanceof e.Not
+          ? 5
+          : n instanceof e.Between || n instanceof e.In
+            ? 7
+            : undefined;
+    return power && power < min ? '(' + sql + ')' : sql;
+  }
+  private binary(n: e.Binary): string {
+    const op = n.text('op') || binaryNames[n.key]!;
+    const power = precedence.get(op) ?? 0;
+    const left = this.operand(n.left, power);
+    const right = this.operand(n.right, power + (['AND', 'OR'].includes(op) ? 0 : 1));
+    const d = this.dialect;
+    let sql: string;
+    if (n.args.isNot) sql = left + ' IS NOT ' + right;
+    else if (
+      op === 'ILIKE' &&
+      d.is('mysql', 'bigquery', 'trino', 'presto', 'athena', 'hive', 'sqlite', 'tsql', 'oracle')
+    )
+      sql = 'LOWER(' + left + ') ' + (n.args.negate ? 'NOT ' : '') + 'LIKE LOWER(' + right + ')';
+    else if (op === '||' && d.is('mysql', 'tsql', 'fabric')) sql = 'CONCAT(' + left + ', ' + right + ')';
+    else if (op === ':' && (n.parent instanceof e.Func || n.parent instanceof e.ArrayExpr))
+      sql = left + ': ' + right;
+    else if (op === ':' || op === '->' || op === '->>') sql = left + op + right;
+    else if (op === '<=>' && !d.is('mysql', 'spark', 'databricks', 'hive'))
+      sql = left + ' IS NOT DISTINCT FROM ' + right;
+    else if (op === 'IS NOT DISTINCT FROM' && d.is('mysql', 'spark', 'databricks', 'hive'))
+      sql = left + ' <=> ' + right;
+    else if (op === 'AGAINST') sql = left + ' AGAINST(' + right + ')';
+    else {
+      const comments =
+        this.options.comments === false
+          ? ''
+          : n
+              .list('operatorComments')
+              .map((c) => comment(c.name))
+              .join(' ');
+      sql = spaced(left, !!n.args.negate && 'NOT', op, comments, right);
+    }
+    if (n.child('escape')) sql += ' ESCAPE ' + this.generate(n.child('escape')!);
+    return sql;
+  }
+  private bracket(n: e.Bracket): string {
+    const d = this.dialect;
+    const base = this.generate(n.child('this')!);
+    const indexes = n.expressions.map((index) => {
+      let idx = index;
+      let offset = Number(n.args.offset);
+      const explicit =
+        index instanceof e.Func &&
+        ['OFFSET', 'ORDINAL', 'SAFE_OFFSET', 'SAFE_ORDINAL'].includes(index.sqlName);
+      if (explicit && d.is('bigquery', 'generic') && !n.args.bigquery) return this.generate(index);
+      if (explicit) {
+        if (d.is('bigquery')) return this.generate(index);
+        offset = index.sqlName.includes('ORDINAL') ? 1 : 0;
+        idx = index.expressions[0]!;
+        if (index.sqlName.includes('SAFE'))
+          this.unsupported('Safe array access requires bounds checking for ' + d.name);
+      }
+      const shift = d.offset - offset;
+      const type = n.child('this')?.type ?? '';
+      const typedArray = /^ARRAY(?:[<(]|$)|\[\]$/i.test(type);
+      if (shift && (explicit || typedArray || n.this instanceof e.ArrayExpr) && !(idx instanceof e.Slice)) {
+        if (idx instanceof e.Literal && idx.isNumber && /^\d+$/.test(idx.name))
+          return String(BigInt(idx.name) + BigInt(shift));
+        if (!(idx instanceof e.Literal)) return this.operand(idx, 9) + (shift > 0 ? ' + 1' : ' - 1');
+      }
+      return this.generate(idx);
+    });
+    return base + '[' + indexes.join(', ') + ']';
+  }
+  private dataType(n: e.DataType): string {
+    const d = this.dialect;
+    const values = this.join(n.expressions);
+    if (n.args.quoted) return this.quoted(n.name);
+    if (
+      d.is('clickhouse') &&
+      n.parent instanceof e.Cast &&
+      !n.args.clickhouse &&
+      !['ARRAY', 'MAP', 'TUPLE', 'NULLABLE'].includes(n.name)
+    ) {
+      const type = n.copy().set('clickhouse', true);
+      return 'Nullable(' + this.dataType(type) + ')';
+    }
+    const name = typeName(n.name, d, n.parent instanceof e.Cast);
+    if (n.name === 'ARRAY' && values && d.is('duckdb', 'postgres')) return values + '[]';
+    if (d.is('trino', 'presto', 'athena') && ['TIMESTAMPTZ', 'TIMETZ'].includes(n.name)) {
+      return n.name.slice(0, -2) + (values ? '(' + values + ')' : '') + ' WITH TIME ZONE';
+    }
+    if (n.args.emptyArgs) return name + '()';
+    if (!values || (d.is('bigquery') && n.name === 'DECIMAL' && n.parent instanceof e.Cast)) return name;
+    if (
+      ['ARRAY', 'MAP', 'ROW', 'STRUCT'].includes(n.name) &&
+      !d.is('presto', 'trino', 'athena', 'duckdb', 'clickhouse')
+    )
+      return name + '<' + values + '>';
+    return name + '(' + values + ')';
+  }
+  private call(n: e.Func): string {
+    const d = this.dialect;
+    let name = n.sqlName;
+    const args = n.expressions.map((arg) => this.generate(arg));
+    const [x, y, z] = args;
+    const spark = d.is('spark', 'spark2', 'hive', 'databricks');
+    const presto = d.is('presto', 'trino', 'athena', 'dune');
+    if (n.args.side)
+      return (
+        'TRIM(' +
+        spaced(
+          n.text('side'),
+          n.child('trim') && this.generate(n.child('trim')!),
+          n.child('from') && 'FROM ' + this.generate(n.child('from')!),
+        ) +
+        ')'
+      );
+    if (n.args.prefix || n.args.quotedName) {
+      const fn = n.child('quotedName') ? this.generate(n.child('quotedName')!) : name;
+      name = (n.args.prefix ? this.join(n.list('prefix'), '.') + '.' : '') + fn;
+    } else if (name === 'IF' && args.length >= 2 && !n.expressions.some((v) => v instanceof e.Alias)) {
+      if (d.is('snowflake')) name = 'IFF';
+      else if (d.is('tsql', 'fabric', 'sqlite')) name = 'IIF';
+      else if (!spark && !presto && !d.is('bigquery', 'mysql', 'doris', 'starrocks'))
+        return spaced('CASE WHEN', x, 'THEN', y, z !== undefined && 'ELSE ' + z, 'END');
+    } else if (name === 'LENGTH') {
+      if (d.is('mysql')) name = 'CHAR_LENGTH';
+      if (d.is('tsql', 'fabric')) name = 'LEN';
+    } else if (name === 'SUBSTRING' || name === 'SUBSTR') {
+      if (d.is('postgres') && y) return 'SUBSTRING(' + x + ' FROM ' + y + (z ? ' FOR ' + z : '') + ')';
+      name = presto || d.is('oracle') ? 'SUBSTR' : 'SUBSTRING';
+    } else if (name === 'TIME_TO_STR' && y) {
+      if (d.is('generic')) return 'TIME_TO_STR(' + x + ', ' + y + ')';
+      const fmt = n.expressions[1]!;
+      const source = n.text('timeSource');
+      const java = ['spark', 'spark2', 'databricks', 'hive'].includes(source);
+      const raw = n.text('sourcePattern');
+      const converted =
+        source === d.name && raw ? raw : java && d.is('bigquery') ? fmt.name : formatTime(fmt.name, d);
+      const pattern = fmt instanceof e.Literal ? this.string(converted) : y;
+      if (d.is('sqlite')) return 'STRFTIME(' + pattern + ', ' + x + ')';
+      if (source === 'mysql' && d.is('bigquery')) return 'FORMAT_TIMESTAMP(' + pattern + ', ' + x + ')';
+      if ((java && !spark) || (source === 'mysql' && !d.is('mysql')))
+        args[0] = 'CAST(' + x + ' AS ' + typeName('TIMESTAMP', d, true) + ')';
+      if (d.is('bigquery')) return 'FORMAT_DATE(' + pattern + ', ' + args[0] + ')';
+      name = d.is('postgres', 'snowflake', 'oracle', 'redshift')
+        ? 'TO_CHAR'
+        : d.is('duckdb')
+          ? 'STRFTIME'
+          : 'DATE_FORMAT';
+      args[1] = pattern;
+    } else if (name === 'EPOCH_MS' && x && !d.is('duckdb')) {
+      if (spark) return 'FROM_UNIXTIME(' + x + ' / POW(10, 3))';
+      if (d.is('bigquery')) return 'TIMESTAMP_MILLIS(' + x + ')';
+      if (d.is('postgres', 'snowflake')) return 'TO_TIMESTAMP(' + x + ' / 1000.0)';
+    } else if (name === 'APPROX_DISTINCT' && (spark || d.is('bigquery', 'snowflake', 'duckdb'))) {
+      name = 'APPROX_COUNT_DISTINCT';
+      if (y && !d.is('spark', 'databricks')) {
+        this.unsupported('Approximate distinct accuracy is unsupported in ' + d.name);
+        args.splice(1);
+      }
+    } else if (name === 'CURRENT_TIMESTAMP' && !x) {
+      if (d.is('postgres', 'duckdb', 'tsql', 'fabric', 'sqlite', 'oracle', 'redshift') || presto) return name;
+      return name + '()';
+    } else if ((name === 'DATE_ADD' || name === 'DATE_SUB') && n.expressions[1] instanceof e.Interval) {
+      const interval = n.expressions[1];
+      const unit = interval.text('unit');
+      const sign = name === 'DATE_ADD' ? '+' : '-';
+      if (d.is('postgres', 'duckdb', 'snowflake', 'sqlite')) return x + ' ' + sign + ' ' + y;
+      if (presto)
+        return (
+          'DATE_ADD(' +
+          this.string(unit) +
+          ', ' +
+          (sign === '-' ? '-' : '') +
+          'CAST(' +
+          this.generate(interval.child('this')!) +
+          ' AS BIGINT), ' +
+          x +
+          ')'
+        );
+      if (spark && unit === 'DAY') args[1] = interval.name;
+    } else if (name === 'CONCAT' && args.length > 1 && d.is('sqlite')) return args.join(' || ');
+    else if (name === 'RAND' && d.is('postgres', 'duckdb', 'sqlite')) name = 'RANDOM';
+    else if (name === 'RANDOM' && (spark || d.is('mysql', 'bigquery'))) name = 'RAND';
+    if (n.args.bare) return name;
+    if (n.args.isNull && d.is('bigquery')) name = 'IFNULL';
+    if (name === 'COUNT' && d.is('tsql', 'fabric') && !n.args.smallCount) name = 'COUNT_BIG';
+    if (n.args.original && !n.args.quotedName && !n.args.prefix && d.is('clickhouse')) {
+      if (name === 'CURRENTDATABASE') name = 'CURRENT_DATABASE';
+      else if (!['HEX', 'UNHEX', 'CONCAT', 'LOWER', 'UPPER', 'LENGTH'].includes(name))
+        name = n.text('original');
+    }
+    if (n.args.params) name += '(' + this.join(n.list('params')) + ')';
+    const suffix = ['order', 'limit', 'suffix'].map((k) => (n.child(k) ? this.generate(n.child(k)!) : ''));
+    const gap =
+      n.args.spaced || (['ANY', 'ALL', 'SOME'].includes(name) && n.expressions[0] instanceof e.Query)
+        ? ' '
+        : '';
+    if (!n.args.distinct && !n.args.separator && !suffix.some(Boolean))
+      return name + gap + this.arguments(args, !!n.args.spaced && args.length > 1);
+    return (
+      name +
+      gap +
+      '(' +
+      spaced(!!n.args.distinct && 'DISTINCT', args.join(n.text('separator') || ', '), ...suffix) +
+      ')'
+    );
+  }
+  private write(n: e.Expression): string {
+    const a = n.args;
+    const get = (k: string) => (n.child(k) ? this.generate(n.child(k)!) : '');
+    const list = (k: string) => this.join(n.list(k));
+    const columns = a.columns
+      ? n instanceof e.Create
+        ? this.block(this.join(n.list('columns'), ',' + this.nl))
+        : '(' + list('columns') + ')'
+      : '';
+    if (n instanceof e.Create || n instanceof e.Drop || n instanceof e.Alter) {
+      const name = get('this') + (a.others ? ', ' + list('others') : '');
+      const head = spaced(
+        n.key.toUpperCase(),
+        n.text('flags'),
+        n.text('kind'),
+        !!a.exists && (n instanceof e.Create ? 'IF NOT EXISTS' : 'IF EXISTS'),
+        name,
+      );
+      const properties = get('properties');
+      const foreign = n.child('foreignKey');
+      if (foreign) {
+        const action = spaced(
+          'ADD CONSTRAINT',
+          this.generate(foreign.child('this')!),
+          'FOREIGN KEY (' + this.join(foreign.list('columns')) + ')',
+          'REFERENCES',
+          this.generate(foreign.child('target')!),
+          !!foreign.args.references && this.block(this.join(foreign.list('references'), ',' + this.nl)),
+          properties,
+        );
+        return this.clause(head, action);
+      }
+      const tight =
+        n instanceof e.Create &&
+        properties.startsWith('(') &&
+        ['FUNCTION', 'PROCEDURE'].includes(n.text('kind'));
+      return spaced(
+        head + (tight ? properties : ''),
+        columns,
+        !tight && properties,
+        !!a.expression && 'AS',
+        get('expression'),
+        get('suffix'),
+      );
+    }
+    if (n instanceof e.Insert) {
+      if (a.multi) {
+        const branches = n
+          .list('branches')
+          .map(
+            (b) =>
+              'WHEN ' + this.generate(b.child('this')!) + ' THEN INTO ' + this.generate(b.child('true')!),
+          )
+          .join(this.nl);
+        return this.clause('INSERT ' + n.text('multi'), branches) + this.nl + get('expression');
+      }
+      if (!a.this) return spaced('INSERT', columns, 'VALUES', get('expression'));
+      return (
+        spaced(
+          'INSERT',
+          a.overwrite ? (a.directory ? 'OVERWRITE' : 'OVERWRITE TABLE') : 'INTO',
+          get('this'),
+          !!a.partition && 'PARTITION(' + list('partition') + ')',
+          !!a.exists && 'IF EXISTS',
+          columns,
+        ) +
+        (a.replace ? this.nl + 'REPLACE WHERE ' + get('replace') : '') +
+        this.nl +
+        (a.default ? 'DEFAULT VALUES' : get('expression'))
+      );
+    }
+    if (n instanceof e.Delete)
+      return spaced(
+        'DELETE',
+        !!a.this && 'FROM ' + get('this'),
+        !!a.using && 'USING ' + list('using'),
+        get('where'),
+      );
+    if (n instanceof e.Update) {
+      const joins = n
+        .list('joins')
+        .map((j) => (j.args.comma ? ', ' + this.generate(j.child('this')!) : ' ' + this.generate(j)))
+        .join('');
+      return spaced(
+        'UPDATE',
+        get('this') + joins,
+        this.clause('SET', this.join(n.expressions, ',' + this.nl)),
+        !!a.from && 'FROM ' + get('from'),
+        get('where'),
+      );
+    }
+    if (n instanceof e.Merge)
+      return [
+        'MERGE INTO ' + get('this'),
+        'USING ' + get('using'),
+        'ON ' + get('on'),
+        this.join(n.list('whens'), this.nl),
+      ].join(this.nl);
+    if (n instanceof e.If)
+      return spaced(
+        'WHEN',
+        !!a.not && 'NOT',
+        'MATCHED',
+        !!a.by && 'BY ' + n.text('by'),
+        !!a.this && 'AND ' + get('this'),
+        'THEN',
+        get('true'),
+      );
+    throw new UnsupportedError('Unknown expression ' + n.key);
+  }
+}

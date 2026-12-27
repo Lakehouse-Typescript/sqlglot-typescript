@@ -1,0 +1,80 @@
+# API guide
+
+Import core functions and types from `sqlglot-typescript`. Class constructors are available under `exp` and through `sqlglot-typescript/expressions`.
+
+## Parsing and rendering
+
+```ts
+import { exp, parseOne, parse, tokenize } from 'sqlglot-typescript';
+
+const sql = 'SELECT t.id, t.price AS cost FROM shop.orders AS t';
+const tree = parseOne(sql, { read: 'postgres', into: exp.Select });
+const limited = tree.limit(20);
+const columns = tree.findAll(exp.Column).map(c => [c.table, c.name]);
+const spark = tree.sql({ dialect: 'spark', identify: true, pretty: true });
+const restored = exp.Expression.load(tree.dump());
+const statements = parse('SELECT 1; SELECT 2');
+const tokens = tokenize(sql, 'postgres');
+```
+
+`into` checks the root class at runtime and narrows the TypeScript return type. It also supports standalone table, identifier and data type fragments.
+
+`parse` returns one expression per nonempty statement. `parseOne` returns one expression or an `exp.Block` for a script. `transpile` returns a string array. It writes the input dialect by default. Set `identity: false` for generic output. `format` returns one string and enables pretty printing by default.
+
+| Option | Meaning |
+| --- | --- |
+| `read`, `dialect` | Source dialect, with `read` taking precedence during parsing |
+| `write`, `dialect` | Target dialect for generation |
+| `pretty`, `indent` | Multiline output and spaces per level, default 2 |
+| `identify`, `normalize`, `comments` | Quote identifiers, lowercase unquoted names, include comments |
+| `maxDepth`, `maxTokens` | Parser nesting budget and optional token budget |
+| `schema` | Schema for type-aware translation and analysis |
+| `unsupportedLevel`, `onWarning` | Choose `warn`, `raise`, `immediate` or `ignore` and receive warning messages |
+
+Token and node offsets use zero-based UTF-16 ranges with an exclusive end. Lines and Unicode character columns start at one. `ParseError.errors` includes offsets, highlighted text, context, line and column. `TokenError` extends `ParseError`. `UnsupportedError` represents a reported generation constraint in strict mode.
+
+## Traversal and changes
+
+The default walk is breadth-first. Pass `false` for depth-first traversal. Each child records its `parent`, `argKey` and list `index`. Read a single child through `child(key)` and a list through `list(key)`. Use `set`, `append`, `replace` and `pop` to maintain parent pointers.
+
+`transform` visits nodes in preorder. Return the same node to descend, a new expression to replace its subtree, or `null` to remove a child. Pass `{ copy: false }` for in-place visits. `diff` compares structural arguments and reports insert, remove, update and move edits with paths. Add `includeUnchanged: true` for keep records.
+
+## Schema and lineage
+
+```ts
+import { annotateTypes, lineage, optimize, transpile } from 'sqlglot-typescript';
+
+const schema = { sales: { events: { id: 'INT', tags: 'TEXT[]', payload: 'JSON' } } };
+const q = 'SELECT tags[1], payload[1] FROM sales.events';
+const [out] = transpile(q, { schema, read: 'duckdb', write: 'bigquery' });
+// SELECT tags[0], payload[1] FROM sales.events
+const tree = annotateTypes(q, { schema });
+const result = optimize('SELECT * FROM sales.events WHERE 1 = 1', { schema });
+const sources = lineage(null, 'SELECT * FROM sales.events', { schema });
+console.log(sources.get('id')?.leaves);
+// [ 'sales.events.id' ]
+```
+
+A schema accepts column-type mappings, column-name arrays or nested catalog and schema objects. `MappingSchema` also resolves unique suffixes. `annotateTypes` records inferred types on a copy. A missing type leaves the written index intact.
+
+`lineage(name, sql)` returns a graph with `downstream` dependencies and a deduplicated list of physical `leaves`. A zero-based number selects a projection by position. Pass `null` for a map of output names. Supply `sources` to trace a named SQL model through its definition. Lineage tracks values used by the projection. Use `findTables` for statement-wide table dependencies including write targets.
+
+`qualify` resolves columns against source aliases. `optimize` applies qualification when a schema is given, then simplifies arithmetic and predicates. Set `expandStars: false` to keep wildcard projections. `validate: false` allows unresolved references during exploratory analysis.
+
+For `INSERT ... SELECT` and `CREATE ... AS SELECT`, qualification and optimization return the whole statement. A CTE's declared column names take precedence over the names inside its query.
+
+When translating `SELECT * ... QUALIFY` to a dialect such as SQLite, supply a schema to keep the result columns in their original order and hide the window expression used for filtering. The executor reads these names from the input rows or the supplied schema.
+
+## Execution
+
+```ts
+import { execute } from 'sqlglot-typescript/executor';
+
+const rows = execute('SELECT id FROM events WHERE id >= ? ORDER BY id', {
+  tables: { events: [{ id: 1 }, { id: 2 }] },
+  parameters: [2],
+});
+// [{ id: 2 }]
+```
+
+The optional Node entry point uses a fresh SQLite database for each call. It accepts a single query. Supply a schema for empty tables and `readBigInts: true` for exact integer results. SQLite defines execution semantics, available SQL functions and data conversions. Use trusted SQL and bind values through `parameters`.

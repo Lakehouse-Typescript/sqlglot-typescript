@@ -1,0 +1,14 @@
+sqlglot-typescript
+
+This package includes adaptations from SQLGlot, copyright (c) 2026 Toby Mao,
+under the MIT license in LICENSE-SQLGLOT.
+
+The tokenizer is adapted from datafusion-typescript (06d14f7), copyright
+2026 The datafusion-typescript authors, and Apache DataFusion sqlparser-rs.
+It uses SQLGlot dialect settings, comment handling and diagnostics.
+
+Apache DataFusion
+Copyright 2019-2026 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
