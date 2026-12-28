@@ -8,6 +8,7 @@ import {
   usesByName,
 } from './projections.js';
 import { OptimizeError } from './errors.js';
+import { inputColumn } from './lambda.js';
 import { parseOne } from './parser.js';
 import { queryTargets, writeColumns, type WriteColumn } from './write-lineage.js';
 import { buildScope, key, localNodes, Scope, type AnalysisOptions, type Binding } from './scope.js';
@@ -203,8 +204,10 @@ function tracer(options: AnalysisOptions) {
           if (child)
             for (const field of outputs(child).names)
               children.set('sub:' + children.size, visit(child, field));
-        } else if (part instanceof e.Column) follow(part);
-        else if (part instanceof e.Star && part.parent instanceof e.Count) {
+        } else if (part instanceof e.Column) {
+          const input = inputColumn(scope, part);
+          if (input) follow(input);
+        } else if (part instanceof e.Star && part.parent instanceof e.Count) {
           for (const binding of scope.sources.values()) add(binding, '*');
         }
       }

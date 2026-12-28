@@ -848,7 +848,11 @@ class Reader {
           if (['LIKE', 'ILIKE', 'RLIKE'].includes(op) && this.take('ANY')) op += ' ANY';
           let right = this.expr(power + 1, stopColon);
           if (op === '->' && !isJsonArrow(this.dialect))
-            left = new e.Lambda({ this: left, expression: right });
+            left = new e.Lambda({
+              this: left,
+              expression: right,
+              read: this.dialect.name,
+            });
           else {
             const types: Record<string, e.ExpressionClass> = {
               '=': e.EQ,

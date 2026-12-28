@@ -65,6 +65,15 @@ A schema accepts column-type mappings, column-name arrays or nested catalog and 
 
 `lineage(name, sql)` returns a graph with `downstream` dependencies and a deduplicated list of physical `leaves`. A zero-based number selects a projection by position. Pass `null` for a map of output names. Supply `sources` to trace a named SQL model through its definition. Lineage tracks values used by the projection. Use `findTables` for statement-wide table dependencies including write targets.
 
+In a higher-order function, lambda parameters belong to the function body.
+Lineage follows the input array and any table columns captured by the lambda.
+
+```ts
+const adjusted = 'SELECT transform(prices, x -> x * rate) AS totals FROM orders';
+console.log(lineage('totals', adjusted, { read: 'spark' }).leaves);
+// [ 'orders.prices', 'orders.rate' ]
+```
+
 Named windows contribute the same inputs as inline windows. A running total
 depends on the amount, the column that groups rows and the column that orders them.
 
@@ -138,7 +147,17 @@ console.log(lineage(1, sql, { schema }).leaves);
 
 For `INSERT ... SELECT` and `CREATE ... AS SELECT`, qualification and optimization return the whole statement. A CTE's declared column names take precedence over the names inside its query.
 
-When translating `SELECT * ... QUALIFY` to a dialect such as SQLite, supply a schema to keep the result columns in their original order and hide the window expression used for filtering. The executor reads these names from the input rows or the supplied schema.
+When translating `QUALIFY` to SQLite, a query like
+`SELECT t.*, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM t QUALIFY rn = 1`
+returns each input column and the rank once, in projection order. Supply a
+schema to hide a window expression used only in the filter. The executor can
+also infer the names from the input rows.
+
+For MySQL, T-SQL and Fabric, `ORDER BY 2 NULLS LAST` checks the second output
+expression for nulls and keeps the sort position. Supply a schema when a
+wildcard determines that position. Project parameters and volatile functions
+in a subquery so the outer query can sort a stable value. Set
+`unsupportedLevel: 'raise'` to flag cases that need an explicit projection.
 
 ## Execution
 

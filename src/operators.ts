@@ -39,7 +39,7 @@ const groups = [
 ];
 const powers = new Map(groups.flatMap((ops, i) => ops.map((op) => [op, i + 1] as const)));
 export function isJsonArrow(dialect: Dialect): boolean {
-  return dialect.is('postgres', 'mysql', 'sqlite', 'redshift');
+  return dialect.is('postgres', 'mysql', 'sqlite', 'redshift', 'materialize', 'risingwave');
 }
 export function precedence(op: string, dialect: Dialect): number | undefined {
   if (op === '||') {

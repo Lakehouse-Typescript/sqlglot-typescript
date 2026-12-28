@@ -1,6 +1,7 @@
 import * as e from './expressions.js';
 import { type ParseOptions } from './dialects.js';
 import { OptimizeError } from './errors.js';
+import { inputColumn } from './lambda.js';
 import { projections, outputName, indexColumns } from './projections.js';
 import { parseOne } from './parser.js';
 import { MappingSchema, tableName, type Schema } from './schema.js';
@@ -66,12 +67,17 @@ export class Scope {
     readonly parent?: Scope,
   ) {}
   get columns(): e.Column[] {
-    return [...localNodes(this.expression)].filter((v): v is e.Column => v instanceof e.Column);
+    return [...localNodes(this.expression)].filter(
+      (v): v is e.Column => v instanceof e.Column && !!inputColumn(this, v),
+    );
   }
   get outputNames(): string[] {
     return projections(this).map(outputName);
   }
   resolve(column: e.Column, validate = true): Binding[] {
+    const input = inputColumn(this, column);
+    if (!input) return [];
+    column = input;
     const qualifier = key(column.table);
     const name = key(column.name);
     const candidates = qualifier

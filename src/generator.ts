@@ -5,10 +5,17 @@ import { precedence, binaryNames } from './operators.js';
 import { annotateTypes } from './types.js';
 import { qualify } from './optimizer.js';
 import { eliminateQualify } from './qualify-filter.js';
+import { eliminateDistinctOn } from './distinct-on.js';
 import { alignByName } from './by-name.js';
 import { duckBooleanCast, duckIntegerCast, duckLike } from './duckdb-sqlite.js';
 import { division, groupAll, sqliteFunction, duckArithmetic } from './portable.js';
 import { formatTime, typeName } from './transforms.js';
+
+function orderPosition(order: e.Expression): number | undefined {
+  let item = order.child('this');
+  while (item instanceof e.Paren) item = item.child('this');
+  if (item instanceof e.Literal && item.isNumber && /^\d+$/.test(item.name)) return Number(item.name);
+}
 
 export function generate(expression: e.Expression, options: GenerateOptions | DialectInput = {}): string {
   const generator = new Generator(options);
@@ -18,19 +25,26 @@ export function generate(expression: e.Expression, options: GenerateOptions | Di
     (expression instanceof e.Query || expression instanceof e.Create || expression instanceof e.Insert)
   ) {
     const selects = expression.findAll(e.Select);
-    const expandStars =
-      !!schema &&
-      selects.some(
-        (select) =>
-          select.expressions.some((item) => item.isStar) &&
-          ((!generator.dialect.supportsQualify && select.args.qualify) ||
-            (generator.dialect.is('sqlite') &&
-              (select.child('group')?.expressions[0] instanceof e.Var ||
-                select.child('order')?.expressions[0]?.args.all ||
-                select.expressions.some(
-                  (p) => p.isStar && Object.keys((p instanceof e.Star ? p : p.child('this')!).args).length,
-                )))),
-      );
+    const expandStars = selects.some(
+      (select) =>
+        select.expressions.some((item) => item.isStar) &&
+        ((schema && !generator.dialect.supportsQualify && select.args.qualify) ||
+          // Derived tables and CTEs can supply the column names for an ordinal without a schema.
+          (generator.dialect.is('mysql', 'tsql', 'fabric') &&
+            select
+              .child('order')
+              ?.expressions.some(
+                (term) => term.args.nullsFirst === !!term.args.desc && orderPosition(term) !== undefined,
+              )) ||
+          (generator.dialect.is('sqlite') && select.args.distinctOn) ||
+          (schema &&
+            generator.dialect.is('sqlite') &&
+            (select.child('group')?.expressions[0] instanceof e.Var ||
+              select.child('order')?.expressions[0]?.args.all ||
+              select.expressions.some(
+                (p) => p.isStar && Object.keys((p instanceof e.Star ? p : p.child('this')!).args).length,
+              )))),
+    );
     const resolveAliases =
       !generator.dialect.supportsQualify &&
       selects.some((select) => {
@@ -331,7 +345,39 @@ export class Generator {
       if (a.nullsFirst === undefined || first === a.nullsFirst) return ordered;
       if (d.is('mysql', 'tsql', 'fabric')) {
         let item = sql;
-        if (n.this instanceof e.Column && !n.this.table && n.parent?.parent instanceof e.Select) {
+        const query = n.parent?.parent;
+        const position =
+          query instanceof e.Query && n.parent?.argKey === 'order' ? orderPosition(n) : undefined;
+        if (position !== undefined && query instanceof e.Query) {
+          // Inside CASE an ordinal is just a constant. Test the projected value, then sort by position.
+          if (!(query instanceof e.Select)) {
+            this.unsupported(
+              'Project compound results in a SELECT before emulating positional NULL ordering',
+            );
+            return ordered;
+          }
+          if (query.selects.slice(0, position).some((p) => p.isStar)) {
+            this.unsupported('Expand the wildcard with a schema to resolve ORDER BY position ' + position);
+            return ordered;
+          }
+          const projection = query.selects[position - 1];
+          if (!projection) {
+            this.unsupported('Unknown ORDER BY position ' + position);
+            return ordered;
+          }
+          const value = projection instanceof e.Alias ? projection.child('this')! : projection;
+          if (value.find(e.Placeholder)) {
+            this.unsupported(
+              'Project bound values in a subquery to preserve positional parameters in ORDER BY',
+            );
+            return ordered;
+          }
+          if (value.findAll(e.Func).some((fn) => /^(RAND|RANDOM|UUID|NEWID)$/i.test(fn.sqlName))) {
+            this.unsupported('Project volatile expressions in a subquery before emulating NULL ordering');
+            return ordered;
+          }
+          item = this.operand(value, 7);
+        } else if (n.this instanceof e.Column && !n.this.table && n.parent?.parent instanceof e.Select) {
           const match = n.parent.parent.expressions.find(
             (v) => v.alias && v.alias.toLowerCase() === n.name.toLowerCase(),
           );
@@ -343,7 +389,7 @@ export class Generator {
           ' IS NULL THEN 1 ELSE 0 END' +
           (desc ? ' DESC' : '') +
           ', ' +
-          item +
+          (position === undefined ? item : sql) +
           (desc ? ' DESC' : a.asc ? ' ASC' : '')
         );
       }
@@ -545,6 +591,10 @@ export class Generator {
     const a = n.args;
     let sql: string;
     if (n instanceof e.Select) {
+      if (a.distinctOn && this.dialect.is('sqlite')) {
+        const ranked = eliminateDistinctOn(n, (reason) => this.unsupported(reason));
+        if (ranked) return this.query(ranked);
+      }
       if (a.qualify && !this.dialect.supportsQualify) {
         return this.query(eliminateQualify(n, (reason) => this.unsupported(reason)));
       }

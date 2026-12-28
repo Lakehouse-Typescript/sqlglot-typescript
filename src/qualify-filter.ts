@@ -25,12 +25,10 @@ export function eliminateQualify(source: e.Select, warn: (reason: string) => voi
     return e.toIdentifier(name);
   };
   const projectsStar = inner.expressions.some((p) => p.isStar);
-  const result: e.Expression[] = [];
+  // One outer star already contains every explicit output and every inner wildcard, in order.
+  const result: e.Expression[] = projectsStar ? [new e.Star()] : [];
   const projections = inner.expressions.map((p, i) => {
-    if (p.isStar) {
-      result.push(new e.Star());
-      return p;
-    }
+    if (p.isStar) return p;
     const expr = p instanceof e.Alias ? p.child('this')! : p;
     const alias =
       p instanceof e.Alias ? p.child('alias') : p instanceof e.Column ? p.child('this') : undefined;
@@ -38,8 +36,12 @@ export function eliminateQualify(source: e.Select, warn: (reason: string) => voi
     const id = rename ? unique('_col_' + i) : alias.copy();
     if (alias) outputs.set(key(alias.name), id);
     aliases.set(expr.sql(), id);
-    const column = new e.Column({ this: id.copy() });
-    result.push(rename && alias ? new e.Alias({ this: column, alias: alias.copy() }) : column);
+    if (!projectsStar) {
+      const column = new e.Column({ this: id.copy() });
+      result.push(rename && alias ? new e.Alias({ this: column, alias: alias.copy() }) : column);
+    } else if (rename && alias) {
+      warn('Expand the wildcard with a schema to preserve repeated output names in QUALIFY');
+    }
     return rename ? new e.Alias({ this: expr.copy(), alias: id.copy() }) : p;
   });
   const rewrite = (node: e.Expression): e.Expression => {

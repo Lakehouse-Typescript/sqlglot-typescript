@@ -34,6 +34,15 @@ function sqliteRows(sql) {
 
 const queries = [
   'SELECT 5 / 2, -5 // 2, 1 / NULL, 8 / (5 / 2)',
+  'SELECT DISTINCT ON (region) region, id FROM sales ORDER BY region, revenue DESC, id',
+  'SELECT DISTINCT ON (region) id FROM sales ORDER BY revenue DESC, id LIMIT 2 OFFSET 1',
+  'SELECT DISTINCT ON (region) * FROM sales ORDER BY ALL DESC',
+  'SELECT DISTINCT ON (1) region AS area, -revenue AS cost FROM sales ORDER BY 1, 2 NULLS FIRST',
+  'SELECT DISTINCT ON (region) region, id FROM sales QUALIFY ROW_NUMBER() OVER (ORDER BY id) > 1 ORDER BY region, id',
+  'SELECT DISTINCT ON (area) UPPER(region) AS area, id AS _rank FROM sales ORDER BY area, id DESC',
+  'SELECT DISTINCT ON (id) region AS id, * EXCLUDE (region, id) FROM sales ORDER BY id, revenue DESC',
+  'SELECT DISTINCT ON (region, orders) id FROM sales ORDER BY id DESC',
+  'SELECT DISTINCT ON (region) region, SUM(revenue) AS total FROM sales GROUP BY region, orders ORDER BY region, total DESC',
   'SELECT * EXCLUDE (entered) FROM sales ORDER BY ALL',
   'SELECT 3 AS x UNION ALL SELECT 2 AS x ORDER BY ALL',
   'SELECT id FROM sales QUALIFY ROW_NUMBER() OVER (ORDER BY id) = 1 ORDER BY ALL',
@@ -172,6 +181,28 @@ try {
     });
     assert.deepEqual(sqliteRows(translated), await duckRows(sql), sql + ' -> ' + translated);
   }
+  // Pass through unresolved wildcards, including a projected window alias on either side.
+  const wildcardQueries = [
+    'SELECT s.*, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM sales s QUALIFY rn <= 2 ORDER BY id',
+    'SELECT ROW_NUMBER() OVER (ORDER BY id) AS rn, *, revenue + 1 AS total FROM sales QUALIFY rn > 1 ORDER BY id',
+  ];
+  for (const sql of wildcardQueries) {
+    const [translated] = transpile(sql, { read: 'duckdb', write: 'sqlite', unsupportedLevel: 'raise' });
+    const expected = await connection.runAndReadAll(sql);
+    assert.deepEqual(
+      sqlite
+        .prepare(translated)
+        .columns()
+        .map((column) => column.name),
+      expected.columnNames(),
+    );
+    assert.deepEqual(
+      sqliteRows(translated),
+      expected.getRowsJS().map((row) => row.map(comparable)),
+      sql,
+    );
+  }
+  console.log(wildcardQueries.length + ' wildcard QUALIFY queries match in column names, order and values.');
   const reverse = [
     'SELECT 5 / 0, 5.0 / 0, -5 / 0, 0 / 0, 5 / NULL, NULL / 2',
     'SELECT 5 / 2 / 2, (5 / 2) / 2, 5 / (3 / 2), -5 / 2, 1 / (1 / 2)',
