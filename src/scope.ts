@@ -4,6 +4,7 @@ import { OptimizeError } from './errors.js';
 import { projections, outputName, indexColumns } from './projections.js';
 import { parseOne } from './parser.js';
 import { MappingSchema, tableName, type Schema } from './schema.js';
+import { queryTargets } from './write-lineage.js';
 
 export interface AnalysisOptions extends ParseOptions {
   schema?: Schema;
@@ -158,7 +159,24 @@ export function buildScope(input: e.Sql, options: AnalysisOptions = {}): ScopeTr
           } else if (sql !== undefined) {
             if (resolving.has(key(path))) throw new OptimizeError('Circular SQL source ' + path);
             resolving.add(key(path));
-            source.scope = build(queryOf(expressionOf(sql, options)), new Map());
+            const definition = expressionOf(sql, options);
+            const body = queryOf(definition);
+            source.scope = build(
+              body,
+              new Map(),
+              undefined,
+              body === definition ? undefined : definition.child('with'),
+            );
+            // A named model exposes its destination names to the surrounding query.
+            const names = queryTargets({ statement: definition, schema, root: source.scope }, options);
+            if (names.length) {
+              source.explicitColumns = true;
+              source.columns = names;
+              source.declaredColumns = definition
+                .list('columns')
+                .map((column) => (column instanceof e.ColumnDef ? column.child('this') : column))
+                .filter((column) => column instanceof e.Identifier);
+            }
             resolving.delete(key(path));
             scope.children.push(source.scope);
           } else {

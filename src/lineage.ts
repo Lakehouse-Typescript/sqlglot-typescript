@@ -8,6 +8,8 @@ import {
   usesByName,
 } from './projections.js';
 import { OptimizeError } from './errors.js';
+import { parseOne } from './parser.js';
+import { queryTargets, writeColumns, type WriteColumn } from './write-lineage.js';
 import { buildScope, key, localNodes, Scope, type AnalysisOptions, type Binding } from './scope.js';
 
 export class LineageNode {
@@ -38,15 +40,52 @@ export class LineageNode {
   }
 }
 
+/** Visit inherited clauses at the reference, in the same order as an inline window. */
+function* inputs(value: e.Expression, windows: Map<string, e.Expression | null>, validate: boolean) {
+  for (const part of localNodes(value)) {
+    yield part;
+    if (!(part instanceof e.Identifier)) continue;
+    const reference =
+      (part.parent instanceof e.Window && part.argKey === 'spec') ||
+      (part.parent instanceof e.WindowSpec && part.argKey === 'alias');
+    if (!reference) continue;
+    const chain: e.Expression[] = [];
+    const seen = new Set<string>();
+    let name = part.name;
+    while (name) {
+      const id = key(name);
+      const spec = windows.get(id);
+      if (!spec || seen.has(id)) {
+        if (validate) {
+          const reason = spec === undefined ? 'Unknown' : spec === null ? 'Ambiguous' : 'Cyclic';
+          throw new OptimizeError(reason + ' window ' + name);
+        }
+        break;
+      }
+      seen.add(id);
+      chain.push(spec);
+      name = spec instanceof e.Identifier ? spec.name : spec.alias;
+    }
+    for (const spec of chain.reverse()) yield* localNodes(spec);
+  }
+}
+
 function tracer(options: AnalysisOptions) {
   function describe(scope: Scope) {
     const items = projections(scope);
     const names = items.map(outputName);
     const normalize = usesByName(scope.expression) ? unionKey : key;
+    const windows = new Map<string, e.Expression | null>();
+    for (const definition of scope.expression.list('windows')) {
+      const id = key(definition.name);
+      windows.set(id, windows.has(id) ? null : definition.child('spec')!);
+    }
     return {
       items,
       names,
       normalize,
+      windows,
+      firstWildcard: items.findIndex((item) => item.expression.isStar),
       indices: indexColumns(names, normalize),
       nodes: new Map<string, LineageNode>(),
     };
@@ -62,7 +101,7 @@ function tracer(options: AnalysisOptions) {
   }
   const validate = options.validate ?? true;
   function visit(scope: Scope, output: string | number, prefix = ''): LineageNode {
-    const { items, names, indices, nodes, normalize } = outputs(scope);
+    const { items, names, indices, nodes, normalize, windows } = outputs(scope);
     const name = typeof output === 'number' ? names[output] : output;
     if (name === undefined) throw new OptimizeError('Unknown projection ' + output);
     const id = prefix + name;
@@ -125,13 +164,19 @@ function tracer(options: AnalysisOptions) {
       const ref = binding.alias + '.' + field;
       if (children.has(ref)) return;
       if (binding.scope && field === '*') {
-        for (const output of outputs(binding.scope).names) {
-          const name = binding.alias + '.' + output;
-          children.set(name, visit(binding.scope, output, binding.alias + '.'));
+        for (const [i, output] of outputs(binding.scope).names.entries()) {
+          const label = binding.columns?.[i] ?? output;
+          const name = binding.alias + '.' + label;
+          const slot = binding.columnIndex?.get(key(label)) === -1 ? 'slot:' + i + ':' + name : name;
+          children.set(slot, visit(binding.scope, i, binding.alias + '.'));
         }
       } else if (binding.scope) {
         const index = position ?? binding.columnIndex?.get(key(field)) ?? -1;
-        const target = index >= 0 && !outputs(binding.scope).items[index]?.expression.isStar ? index : field;
+        const { items, firstWildcard } = outputs(binding.scope);
+        // A declared alias identifies a slot, not the physical name inside an unresolved star.
+        if (binding.explicitColumns && firstWildcard >= 0 && index >= firstWildcard)
+          throw new OptimizeError('Supply a source schema to resolve wildcard positions in a column list');
+        const target = index >= 0 && !items[index]?.expression.isStar ? index : field;
         children.set(ref, visit(binding.scope, target, binding.alias + '.'));
       } else {
         children.set(
@@ -151,6 +196,19 @@ function tracer(options: AnalysisOptions) {
       if (!matches.length) children.set(col.sql(), new LineageNode(col.sql(), col, scope.expression));
       for (const binding of matches) add(binding, col.name);
     };
+    const followValue = (value: e.Expression) => {
+      for (const part of inputs(value, windows, validate)) {
+        if (part instanceof e.Query) {
+          const child = scope.subqueries.get(part);
+          if (child)
+            for (const field of outputs(child).names)
+              children.set('sub:' + children.size, visit(child, field));
+        } else if (part instanceof e.Column) follow(part);
+        else if (part instanceof e.Star && part.parent instanceof e.Count) {
+          for (const binding of scope.sources.values()) add(binding, '*');
+        }
+      }
+    };
     if (projection.sources) {
       const field = item instanceof e.Alias ? item.name : item.outputName;
       for (const source of projection.sources) add(source, field, projection.position);
@@ -158,25 +216,14 @@ function tracer(options: AnalysisOptions) {
       const star = item instanceof e.Star ? item : item.child('this')!;
       const replacement = star.list('replace').find((v) => key(v.alias) === key(name));
       if (replacement) {
-        for (const col of replacement.findAll(e.Column)) follow(col);
+        followValue(replacement);
       } else if (name === '*') {
         const bindings =
           item instanceof e.Column ? scope.resolve(item, validate) : [...scope.sources.values()];
         for (const binding of bindings) for (const col of binding.columns ?? ['*']) add(binding, col);
       } else follow(e.column(name, item instanceof e.Column ? item.table : undefined));
     } else {
-      for (const value of projection.values ?? [item])
-        for (const part of localNodes(value)) {
-          if (part instanceof e.Query) {
-            const child = scope.subqueries.get(part);
-            if (child)
-              for (const field of outputs(child).names)
-                children.set('sub:' + children.size, visit(child, field));
-          } else if (part instanceof e.Column) follow(part);
-          else if (part instanceof e.Star && part.parent instanceof e.Count) {
-            for (const binding of scope.sources.values()) add(binding, '*');
-          }
-        }
+      for (const value of projection.values ?? [item]) followValue(value);
     }
     node.downstream.push(...children.values());
     return node;
@@ -191,8 +238,33 @@ export function lineage(
   sql: e.Sql,
   options: AnalysisOptions = {},
 ): LineageNode | Map<string, LineageNode> {
-  const { root } = buildScope(sql, options);
+  const statement = typeof sql === 'string' ? parseOne(sql, options) : sql;
   const { visit, outputs } = tracer(options);
+  function traceWrites(columns: WriteColumn[]) {
+    const trace = (i: number) => {
+      const output = columns[i];
+      if (!output) throw new OptimizeError('Unknown projection ' + column);
+      const values = output.values.map(({ scope, position }) => visit(scope, position));
+      const node = new LineageNode(
+        output.name,
+        values.length === 1 ? values[0]!.expression : statement,
+        statement,
+      );
+      for (const value of values) node.downstream.push(...value.downstream);
+      return node;
+    };
+    if (column === null) return new Map(columns.map(({ name }, i) => [name, trace(i)]));
+    return trace(
+      typeof column === 'number' ? column : columns.findIndex(({ name }) => key(name) === key(column)),
+    );
+  }
+  if (statement instanceof e.Merge || statement instanceof e.Update)
+    return traceWrites(writeColumns(statement, options));
+  const tree = buildScope(statement, options);
+  const { root } = tree;
+  const targets = queryTargets(tree, options, (scope) => outputs(scope).items);
+  if (targets.length)
+    return traceWrites(targets.map((name, position) => ({ name, values: [{ scope: root, position }] })));
   if (column !== null) return visit(root, column);
   return new Map(outputs(root).names.map((name) => [name, visit(root, name)]));
 }

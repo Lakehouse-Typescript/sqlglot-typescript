@@ -132,7 +132,10 @@ class Reader {
   private mark<T extends e.Expression>(node: T, start: number): T {
     const first = this.tokens[start]!;
     const last = this.peek(-1)!;
-    if (node instanceof e.Cast && ['DATE', 'TIMESTAMP', 'TIMESTAMPTZ'].includes(node.text('to')))
+    if (
+      node instanceof e.Cast &&
+      (this.dialect.is('duckdb') || ['DATE', 'TIMESTAMP', 'TIMESTAMPTZ'].includes(node.text('to')))
+    )
       node.set('read', this.dialect.name);
     node.meta = { start: first.start, end: last.end, line: first.line, col: first.col };
     for (const t of [first, last]) {
@@ -240,6 +243,9 @@ class Reader {
       else if (ctes) this.fail('Expected a statement after WITH');
       else node = this.aliased();
       if (ctes) node.set('with', ctes);
+      // PostgreSQL permits a prefix of the target columns or output aliases.
+      if (this.dialect.is('postgres') && (node instanceof e.Insert || node instanceof e.Create))
+        node.set('read', this.dialect.name);
       this.mark(node, s);
       return this.mark(node, start);
     });
@@ -746,7 +752,7 @@ class Reader {
           continue;
         }
         if (this.take('::')) {
-          left = new e.Cast({ this: left, to: this.dataType() });
+          left = this.mark(new e.Cast({ this: left, to: this.dataType() }), start);
           continue;
         }
         if (this.take('[')) {
@@ -807,7 +813,7 @@ class Reader {
         }
         const negated =
           this.is('NOT') &&
-          ['IN', 'BETWEEN', 'LIKE', 'ILIKE', 'RLIKE', 'REGEXP', 'SIMILAR'].includes(this.key(1));
+          ['IN', 'BETWEEN', 'LIKE', 'ILIKE', 'RLIKE', 'REGEXP', 'SIMILAR', 'GLOB'].includes(this.key(1));
         let op = this.key(negated ? 1 : 0);
         if (op === 'AT' && this.at('AT', 'TIME', 'ZONE')) op = 'AT TIME ZONE';
         if (op === 'SIMILAR') op = 'SIMILAR TO';
@@ -865,7 +871,10 @@ class Reader {
             const ctor = types[op] ?? e.Binary;
             if (op === ':' && right instanceof e.Column && !right.table) right = right.child('this')!.copy();
             left = new ctor({ this: left, expression: right, op });
-            if ((op === '/' || op === '//') && !this.dialect.is('generic'))
+            if (
+              ((op === '/' || op === '//') && !this.dialect.is('generic')) ||
+              (['LIKE', '%', '+', '-'].includes(op) && this.dialect.is('duckdb'))
+            )
               left.set('read', this.dialect.name);
             if (operatorToken.comments.length) {
               this.comments.add(operatorToken);
@@ -1261,6 +1270,33 @@ class Reader {
       if (
         !qualified &&
         (nativeTime ||
+          (this.dialect.is('duckdb') &&
+            [
+              'DATE_DIFF',
+              'DATEDIFF',
+              'SPLIT_PART',
+              'GREATEST',
+              'LEAST',
+              'STARTS_WITH',
+              'PREFIX',
+              'ENDS_WITH',
+              'SUFFIX',
+              'CONTAINS',
+              'MOD',
+              'DATE_ADD',
+              'REGEXP_MATCHES',
+              'REGEXP_EXTRACT',
+              'REGEXP_REPLACE',
+              'LIST_AGGREGATE',
+              'UNNEST',
+              'STRPTIME',
+              'TRY_STRPTIME',
+              'TIME_BUCKET',
+              'DATE_SUB',
+              'EPOCH',
+              'ARG_MIN',
+              'ARG_MAX',
+            ].includes(name)) ||
           ['CONCAT', 'DATE_TRUNC', 'DATE_PART', 'COUNT_IF', 'COUNTIF', 'SAFE_DIVIDE'].includes(name))
       )
         fn.set('read', this.dialect.name);
@@ -1365,9 +1401,14 @@ class Reader {
           FLOAT8: 'DOUBLE',
           NUMERIC: 'DECIMAL',
           STRING: 'TEXT',
-          SIGNED: 'BIGINT',
+          SIGNED: this.dialect.is('duckdb') ? 'INT' : 'BIGINT',
         }),
       );
+      if (this.dialect.is('duckdb')) {
+        normalized.set('INT16', 'SMALLINT');
+        normalized.set('INT32', 'INT');
+        normalized.set('INT64', 'BIGINT');
+      }
       if (this.dialect.is('bigquery')) {
         normalized.set('INT64', 'BIGINT');
         normalized.set('FLOAT64', 'DOUBLE');
@@ -1510,7 +1551,7 @@ class Reader {
             if (this.is('PRIMARY', 'FOREIGN', 'UNIQUE', 'CONSTRAINT') || this.at('CHECK', '('))
               return this.fragment([',']);
             const column = this.id();
-            const dataType = kind === 'TABLE' ? this.dataType() : undefined;
+            const dataType = kind === 'TABLE' && !this.is(',', ')') ? this.dataType() : undefined;
             const constraints = this.is(',', ')') ? undefined : this.fragment([',']);
             return new e.ColumnDef({ this: column, kind: dataType, constraints });
           }),
@@ -1539,6 +1580,13 @@ class Reader {
       if (this.queryStart()) node.set('expression', this.statement());
       else if (this.peek()?.quote) node.set('expression', this.id());
       else node.set('expression', this.fragment());
+    }
+    if (command === 'CREATE' && kind === 'TABLE') {
+      // A name-only list in CREATE TABLE AS takes its types from the query.
+      const columns = node.list('columns');
+      const aliases = columns.filter((c) => c instanceof e.ColumnDef && !c.args.kind);
+      if (aliases.length && (aliases.length !== columns.length || !(node.expression instanceof e.Query)))
+        this.fail('Expected column types or a list of names followed by AS and a query');
     }
     if (!this.is(';', '', ')')) node.set('suffix', this.fragment());
     if (command === 'ALTER' && !node.args.foreignKey && !node.args.expression && !node.args.properties)

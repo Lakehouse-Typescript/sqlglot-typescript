@@ -1,4 +1,5 @@
 import * as e from './expressions.js';
+import { decimalRemainder, duckScalar, duckDateDiff, duckSplitPart } from './duckdb-sqlite.js';
 import type { Dialect } from './dialects.js';
 
 type Report = (message: string) => void;
@@ -9,6 +10,14 @@ function numericKind(expression: e.Expression): NumericKind | undefined {
   if (expression instanceof e.Neg || expression instanceof e.Paren)
     return numericKind(expression.child('this')!);
   if (expression instanceof e.Null) return 'null';
+  if (
+    expression instanceof e.Sub &&
+    dateKind(expression.left) === 'DATE' &&
+    dateKind(expression.right) === 'DATE'
+  )
+    return 'integer';
+  if (expression instanceof e.Div && expression.text('read') === 'duckdb' && expression.text('op') !== '//')
+    return 'fractional';
   if (expression instanceof e.Count || expression instanceof e.RowNumber) return 'integer';
   if (expression instanceof e.Avg) return 'fractional';
   if (expression instanceof e.Literal && expression.isNumber)
@@ -104,6 +113,111 @@ export function division(
   }
 }
 
+function dateKind(node: e.Expression): 'DATE' | 'TIMESTAMP' | undefined {
+  if (node instanceof e.Paren) return dateKind(node.child('this')!);
+  if (node instanceof e.Add || node instanceof e.Sub) {
+    const left = dateKind(node.left),
+      right = dateKind(node.right);
+    if (left && right) return;
+    if (node.right instanceof e.Interval || node.left instanceof e.Interval) return 'TIMESTAMP';
+    return left ?? right;
+  }
+  if (node instanceof e.Func && node.sqlName === 'DATE_ADD')
+    return node.expressions[1] instanceof e.Interval ? 'TIMESTAMP' : 'DATE';
+  const type = node instanceof e.Cast ? node.text('to') : node.type?.toUpperCase();
+  if (type === 'DATE' || type === 'TIMESTAMP') return type;
+}
+
+function dateInterval(date: e.Expression, sql: string, interval: e.Interval, sign: bigint, report: Report) {
+  const amount = interval.child('this');
+  const unit = interval.text('unit').toLowerCase().replace(/s$/, '');
+  if (amount instanceof e.Literal && /^[+-]?\d+$/.test(amount.name)) {
+    const offset = BigInt(amount.name) * sign;
+    if (['day', 'hour', 'minute', 'second'].includes(unit))
+      return 'DATETIME(' + sql + ", '" + offset + ' ' + unit + "s')";
+    if (unit === 'week') return 'DATETIME(' + sql + ", '" + offset * 7n + " days')";
+    if (['month', 'quarter', 'year'].includes(unit)) {
+      if (date.find(e.Window) || date.find(e.AggFunc)) {
+        report('Project window and aggregate dates before adding calendar intervals');
+        return;
+      }
+      const months = offset * (unit === 'year' ? 12n : unit === 'quarter' ? 3n : 1n);
+      // Shift the first of the month and clip the original day to the new
+      // month's last day. SQLite otherwise rolls forward into the next month.
+      return (
+        '(WITH _shift(d) AS MATERIALIZED (VALUES (' +
+        sql +
+        ')) ' +
+        "SELECT DATETIME(d, 'start of month', '" +
+        months +
+        " months', " +
+        "(MIN(CAST(STRFTIME('%d', d) AS INTEGER), " +
+        "CAST(STRFTIME('%d', d, 'start of month', '" +
+        (months + 1n) +
+        " months', '-1 day') AS INTEGER)) - 1) || ' days') FROM _shift)"
+      );
+    }
+  }
+  report('Use a whole DuckDB interval from years through seconds for SQLite date arithmetic');
+}
+
+export function duckArithmetic(
+  a: e.Expression,
+  b: e.Expression,
+  op: string,
+  left: string,
+  right: string,
+  report: Report,
+): string | undefined {
+  if (op === '%') {
+    if (zero(b)) {
+      report('DuckDB remainder by zero requires an explicit NULLIF guard in SQLite');
+      return;
+    }
+    const folded = decimalRemainder(a, b, left, right, report);
+    if (folded) return folded;
+    const x = numericKind(a),
+      y = numericKind(b);
+    if (x === 'null' || y === 'null' || (x === 'integer' && y === 'integer'))
+      return '((' + left + ') % (' + right + '))';
+    if (!x || !y || [a, b].some((arg) => /^(DECIMAL|NUMERIC)/i.test(arg.type ?? arg.text('to'))))
+      report('Supply integer or floating types for DuckDB remainder in SQLite');
+    return 'MOD(' + left + ', ' + right + ')';
+  }
+  const x = dateKind(a),
+    y = dateKind(b);
+  if (!x && !y && !(b instanceof e.Interval || a instanceof e.Interval)) return;
+  if (x === 'DATE' && y === 'DATE' && op === '-')
+    return '((UNIXEPOCH(' + left + ') - UNIXEPOCH(' + right + ')) / 86400)';
+  if (x === 'DATE' && b instanceof e.Interval) return dateInterval(a, left, b, op === '-' ? -1n : 1n, report);
+  if (y === 'DATE' && a instanceof e.Interval && op === '+') return dateInterval(b, right, a, 1n, report);
+  const amount = x ? b : a;
+  if (
+    !((x === 'DATE' && !y) || (y === 'DATE' && !x && op === '+')) ||
+    !(numericKind(amount) === 'integer' || amount instanceof e.Null || amount instanceof e.Placeholder)
+  ) {
+    report(
+      'DuckDB date arithmetic requires DATE values and integer days or a supported literal interval in SQLite',
+    );
+    return;
+  }
+  // A scalar VALUES keeps the order of positional arguments in days + date.
+  if (y) {
+    if (a.find(e.Window) || b.find(e.Window) || a.find(e.AggFunc) || b.find(e.AggFunc)) {
+      report('Project aggregate or window values before adding days on the left of a date');
+      return;
+    }
+    return (
+      '(WITH _args(days, d) AS MATERIALIZED (VALUES (' +
+      left +
+      ', ' +
+      right +
+      ")) SELECT DATE(d, days || ' days') FROM _args)"
+    );
+  }
+  return 'DATE(' + left + ', ' + (op === '-' ? '-' : '') + '(' + right + ") || ' days')";
+}
+
 const aggregates = new Set([
   'COUNTIF',
   'COUNT_IF',
@@ -174,6 +288,21 @@ export function sqliteFunction(n: e.Func, args: string[], report: Report): strin
   const source = n.text('read');
   if (!source || source === 'sqlite') return;
   const [x, y] = args;
+  if (source === 'duckdb') {
+    if (name === 'MOD' || name === 'DATE_ADD') {
+      if (args.length !== 2) {
+        report(name + ' requires two arguments');
+        return;
+      }
+      if (name === 'DATE_ADD' && !dateKind(n.expressions[0]!)) {
+        report('Supply a DATE expression for DATE_ADD in SQLite');
+        return;
+      }
+      return duckArithmetic(n.expressions[0]!, n.expressions[1]!, name === 'MOD' ? '%' : '+', x!, y!, report);
+    }
+    if (name === 'SPLIT_PART') return duckSplitPart(n, args, report);
+    if (name === 'DATE_DIFF' || name === 'DATEDIFF') return duckDateDiff(n, args, report);
+  }
   if (name === 'SAFE_DIVIDE' && source === 'bigquery' && args.length === 2)
     return '(CAST(' + x + ' AS REAL) / NULLIF(' + y + ', 0))';
   if ((name === 'COUNTIF' || name === 'COUNT_IF') && args.length === 1) {
@@ -202,5 +331,8 @@ export function sqliteFunction(n: e.Func, args: string[], report: Report): strin
       }
     }
     report(name + ' requires a supported literal date part and one date value in SQLite');
+    return;
   }
+  if (source === 'duckdb' && !['CONCAT', 'SAFE_DIVIDE', 'COUNTIF', 'COUNT_IF'].includes(name))
+    return duckScalar(n, args, report);
 }

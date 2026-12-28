@@ -59,10 +59,21 @@ The package check builds a tarball, installs it offline into a fresh directory, 
 
 Run `npm run test:duckdb-sqlite` with an available `@duckdb/node-api` package.
 Set `DUCKDB_REFERENCE` to its absolute package directory to use an existing installation.
-The script compares 46 DuckDB-to-SQLite translations and six SQLite-to-DuckDB translations
+The script compares 277 DuckDB-to-SQLite translations and six SQLite-to-DuckDB translations
 over identical in-memory tables in both engines.
 It compares ordered values across integer and fractional division, grouping, filtering, dates,
-nullable values and wildcard projections.
+nullable values, wildcard projections, pattern matching, integer casts, split fields and calendar boundaries.
+
+For DuckDB to SQLite, the following cases use built-in SQLite operations.
+
+- Date arithmetic supports integer day offsets, date subtraction and whole intervals from years through seconds applied to dates. Calendar shifts keep the day where possible and use the last valid day in shorter months. Pass a schema for date columns. Date results use ISO text.
+- Boolean casts recognize DuckDB truth and falsehood literals, predicates, and typed numeric and boolean inputs. Strict mode reports ambiguous text casts.
+- Remainders retain integer precision and fold fixed-point literals with exact decimal arithmetic. A typed integer column and a fixed-point literal use scaled integers when the column range fits. Floating-point expressions use SQLite's math extension.
+- `GREATEST` and `LEAST` skip nulls. `STARTS_WITH`, `ENDS_WITH`, `PREFIX`, `SUFFIX` and `CONTAINS` compare text case-sensitively. Project aggregate and window values before passing them to extrema or suffix functions.
+- `LIKE` and `NOT LIKE` preserve case with `GLOB`. A literal pattern accepts a one-byte escape or `ESCAPE ''`. Bound patterns use the default wildcard rules.
+- Signed integer casts round plain decimal literals exactly, including 64-bit boundaries. Predicates retain true, false and null as 1, 0 and null. Provide a schema for integer and boolean columns. Strict mode reports potential narrowing, range errors and floating-point inputs with different rounding rules.
+- `SPLIT_PART` accepts a one-based integer index. Negative indexes count from the end. Empty separators use Unicode code points. Use a projected column for a window result.
+- `DATE_DIFF` and `DATEDIFF` accept literal year, quarter, month, week, day, hour, minute and second units. Supply ISO calendar dates or local timestamps in years 0001 through 9999. Week differences use whole seven-day periods between the two dates.
 
 When translating from DuckDB, `/` uses a real numerator on SQLite. Use `NULLIF(divisor, 0)` for a
 portable null result at zero. SQLite evaluates `//` translations using the stored operand types.

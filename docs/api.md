@@ -65,6 +65,66 @@ A schema accepts column-type mappings, column-name arrays or nested catalog and 
 
 `lineage(name, sql)` returns a graph with `downstream` dependencies and a deduplicated list of physical `leaves`. A zero-based number selects a projection by position. Pass `null` for a map of output names. Supply `sources` to trace a named SQL model through its definition. Lineage tracks values used by the projection. Use `findTables` for statement-wide table dependencies including write targets.
 
+Named windows contribute the same inputs as inline windows. A running total
+depends on the amount, the column that groups rows and the column that orders them.
+
+```ts
+const running = `SELECT SUM(cents) OVER w AS total FROM orders
+  WINDOW w AS (PARTITION BY channel ORDER BY id)`;
+console.log(lineage('total', running).leaves);
+// [ 'orders.cents', 'orders.channel', 'orders.id' ]
+```
+
+Each query resolves its own window names, including inherited definitions.
+The default validation reports unknown, ambiguous and cyclic references.
+Use `validate: false` to trace the available inputs in a partial query.
+
+For `INSERT`, `CREATE VIEW AS` and `CREATE TABLE AS`, declared destination columns
+match query results by position. Here the first expression is labeled `amount`
+and feeds the destination column `net`.
+
+```ts
+const insert = 'INSERT INTO sales (net, tax) SELECT gross - tax AS amount, tax FROM orders';
+console.log(lineage('net', insert).leaves);
+// [ 'orders.gross', 'orders.tax' ]
+```
+
+Supply the target schema to infer the order for `INSERT INTO sales SELECT ...`.
+Supply source schemas to expand `*` into individual positions. Each row of
+`VALUES` contributes to the same destination columns. When the query supplies
+the output names, use its projection labels. With `read: 'postgres'`, a shorter
+query fills the leading columns of an implicit `INSERT`. A partial list of names
+in `CREATE VIEW` or `CREATE TABLE AS` keeps the remaining query labels.
+
+For `UPDATE ... FROM` and `MERGE`, select a destination column. Each assignment
+contributes its value dependencies. Match conditions and row filters control which
+rows change. Multiple branches contribute to the same output in statement order,
+and `lineage(null, sql)` lists columns in first-assignment order. Supply a target
+schema for a positional `MERGE INSERT VALUES` clause.
+
+```ts
+const merge = `MERGE INTO customers AS d USING profiles AS p ON d.id = p.id
+  WHEN MATCHED THEN UPDATE SET email = p.email
+  WHEN NOT MATCHED THEN INSERT (id, email) VALUES (p.id, p.backup_email)`;
+console.log(lineage('email', merge).leaves);
+// [ 'profiles.email', 'profiles.backup_email' ]
+```
+
+The [dbt and OpenLineage example](../examples/dbt-openlineage.mjs) compiles a
+temporary dbt model, supplies its SQL through `sources` and traces a customer
+`MERGE` back to `raw.profiles`. The OpenLineage SDK validates a job event with
+a `columnLineage` facet. Both branches use `email`, so it appears once alongside
+`backup_email` in the output field's inputs.
+
+With built checkouts of `dbt-typescript`, `openlineage-typescript` and
+`sqlglot-typescript` under one parent directory, run the example locally from
+the SQLGlot checkout. The optional argument points to another directory
+containing the first two checkouts.
+
+```sh
+node examples/dbt-openlineage.mjs
+```
+
 With a schema, `buildScope` and `lineage` count individual columns in a wildcard. Ordinary unions align columns by position. `UNION BY NAME` matches each output to the branches that supply its name. A numeric position also distinguishes columns with repeated labels.
 
 ```ts

@@ -47,10 +47,26 @@ The executable accepts a SQL argument, a file or standard input. Run `node dist/
 node dist/cli.js --read postgres --write spark --pretty 'SELECT id::text FROM orders'
 node dist/cli.js --tables 'WITH t AS (SELECT * FROM sales.orders) SELECT * FROM t'
 node dist/cli.js --lineage revenue 'SELECT SUM(price * qty) AS revenue FROM orders'
+node dist/cli.js --read postgres --lineage net 'CREATE TABLE sales (net) AS SELECT price * qty FROM orders'
 node dist/cli.js --ast 'SELECT a + 1 AS b'
 ```
 
 Use `--strict` to turn reported translation warnings into errors. `--dialects` lists the registered profiles.
+
+## Trace a named model
+
+Pass each model's SQL through `sources`. A declared column list on a view or table
+gives the next query its field names. The example traces `net` through `daily.amount`
+to the two columns used in the calculation.
+
+```js
+import { lineage } from 'sqlglot-typescript';
+
+const sources = { daily: 'CREATE VIEW daily (amount) AS SELECT price * qty FROM orders' };
+const sql = 'INSERT INTO sales (net) SELECT amount FROM daily';
+console.log(lineage('net', sql, { sources }).leaves);
+// [ 'orders.price', 'orders.qty' ]
+```
 
 ## Guides
 

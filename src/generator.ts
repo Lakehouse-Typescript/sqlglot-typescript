@@ -6,7 +6,8 @@ import { annotateTypes } from './types.js';
 import { qualify } from './optimizer.js';
 import { eliminateQualify } from './qualify-filter.js';
 import { alignByName } from './by-name.js';
-import { division, groupAll, sqliteFunction } from './portable.js';
+import { duckBooleanCast, duckIntegerCast, duckLike } from './duckdb-sqlite.js';
+import { division, groupAll, sqliteFunction, duckArithmetic } from './portable.js';
 import { formatTime, typeName } from './transforms.js';
 
 export function generate(expression: e.Expression, options: GenerateOptions | DialectInput = {}): string {
@@ -476,6 +477,11 @@ export class Generator {
       let name = 'CAST';
       if (d.is('sqlite') && n.args.read && n.args.read !== 'sqlite' && !(n instanceof e.TryCast)) {
         const type = n.text('to');
+        if (n.args.read === 'duckdb') {
+          if (type === 'BOOLEAN') return duckBooleanCast(n, body(), (message) => this.unsupported(message));
+          const integer = duckIntegerCast(n, (message) => this.unsupported(message));
+          if (integer) return integer;
+        }
         if (type === 'DATE') return 'DATE(' + body() + ')';
         if (type === 'TIMESTAMP') {
           if (
@@ -724,6 +730,21 @@ export class Generator {
     if (op === '/' || op === '//') {
       const translated = division(n, d, left, right, (message) => this.unsupported(message));
       if (translated) return translated;
+    }
+    if (d.is('sqlite') && n.args.read === 'duckdb' && ['%', '+', '-'].includes(op)) {
+      const translated = duckArithmetic(n.left, n.right, op, left, right, (message) =>
+        this.unsupported(message),
+      );
+      if (translated) return translated;
+    }
+    if (d.is('sqlite') && n.args.read === 'duckdb' && op === 'LIKE') {
+      const glob = duckLike(
+        n,
+        right,
+        (pattern) => this.string(pattern),
+        (message) => this.unsupported(message),
+      );
+      if (glob) return spaced(left, !!n.args.negate && 'NOT', 'GLOB', glob);
     }
     let sql: string;
     if (n.args.isNot) sql = left + ' IS NOT ' + right;
