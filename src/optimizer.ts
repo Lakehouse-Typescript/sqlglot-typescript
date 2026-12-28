@@ -1,34 +1,12 @@
 import * as e from './expressions.js';
 import { OptimizeError } from './errors.js';
-import { buildScope, expressionOf, key, type AnalysisOptions, type Scope } from './scope.js';
+import { buildScope, expressionOf, key, type AnalysisOptions } from './scope.js';
+import { projections, sourceIdentifier } from './projections.js';
+import { isPredicate } from './types.js';
 
 export interface OptimizeOptions extends AnalysisOptions {
   expandStars?: boolean;
   qualify?: boolean;
-}
-function expand(scope: Scope, projection: e.Expression): e.Expression[] {
-  if (!projection.isStar) return [projection];
-  const star = projection instanceof e.Star ? projection : projection.child('this')!;
-  const bindings = projection instanceof e.Column ? scope.resolve(projection) : [...scope.sources.values()];
-  if (!bindings.length || bindings.some((b) => !b.columns?.length || b.columns.includes('*')))
-    return [projection];
-  const exclude = new Set(star.list('except').map((c) => key(c.name)));
-  const replace = new Map(star.list('replace').map((c) => [key(c.alias), c]));
-  const rename = new Map(star.list('rename').map((c) => [key(c.name), c.alias]));
-  const cols: e.Expression[] = [];
-  const merged = projection instanceof e.Star ? scope.using : new Set<string>();
-  for (const name of merged) {
-    if (!exclude.has(name)) cols.push(replace.get(name) ?? e.column(name));
-  }
-  for (const source of bindings) {
-    for (const name of source.columns!) {
-      const field = key(name);
-      if (exclude.has(field) || merged.has(field)) continue;
-      const col = e.column(name, source.alias);
-      cols.push(replace.get(field) ?? (rename.has(field) ? col.as(rename.get(field)!) : col));
-    }
-  }
-  return cols;
 }
 
 export function qualify<T extends e.Expression>(input: T, options?: OptimizeOptions): T;
@@ -39,33 +17,38 @@ export function qualify(input: e.Sql, options: OptimizeOptions = {}): e.Expressi
     const query = scope.expression;
     if (!(query instanceof e.Select)) continue;
     for (const source of scope.sources.values()) {
-      if (source.scope && !source.explicitColumns) source.columns = source.scope.outputNames;
-      if (!source.relation.alias && source.relation instanceof e.Subquery) {
+      if (
+        !source.relation.alias &&
+        (source.relation instanceof e.Subquery || source.relation instanceof e.Values)
+      ) {
         source.relation.set('alias', new e.TableAlias({ this: e.toIdentifier(source.alias) }));
       }
     }
     if (options.expandStars !== false) {
-      const expanded = query.expressions.flatMap((item) => expand(scope, item));
+      const expanded = projections(scope, true).map((item) => item.expression);
       if (!expanded.length) throw new OptimizeError('Star expansion produced an empty projection');
       query.set('expressions', expanded);
     }
     const aliases = new Set(query.expressions.filter((p) => p.alias).map((p) => key(p.alias)));
     for (const col of scope.columns) {
       if (col.findAncestor(e.Lambda)) continue;
-      if (
-        !col.table &&
-        aliases.has(key(col.name)) &&
-        (col.findAncestor(e.Order) ||
+      if (!col.table && aliases.has(key(col.name))) {
+        const filter = col.findAncestor(e.Qualify);
+        // DuckDB resolves QUALIFY against input columns first, while ORDER BY prefers aliases.
+        if (filter?.parent === query && filter.text('read') === 'duckdb') {
+          const name = key(col.name);
+          if (![...scope.sources.values()].some((s) => s.columnIndex?.has(name))) continue;
+        } else if (
+          filter ||
+          col.findAncestor(e.Order) ||
           col.findAncestor(e.Group) ||
-          col.findAncestor(e.Having) ||
-          col.findAncestor(e.Qualify))
-      )
-        continue;
+          col.findAncestor(e.Having)
+        )
+          continue;
+      }
       const matches = scope.resolve(col, options.validate ?? true);
       if (!col.table && matches.length === 1) {
-        const source = matches[0]!;
-        const id = source.relation.child('alias')?.child('this') ?? source.relation.child('this');
-        col.set('table', id instanceof e.Identifier ? id.copy() : e.toIdentifier(source.alias));
+        col.set('table', sourceIdentifier(matches[0]!));
       }
     }
   }
@@ -80,6 +63,20 @@ function integer(node: e.Expression): bigint | undefined {
   }
   return undefined;
 }
+
+function changesLiteralMeaning(node: e.Expression, folded: e.Expression): boolean {
+  if (!(folded instanceof e.BooleanLiteral || (folded instanceof e.Literal && folded.isNumber))) return false;
+  while (
+    node.parent instanceof e.Paren ||
+    node.parent instanceof e.Neg ||
+    (node.parent instanceof e.Binary && node.parent.text('op') === 'COLLATE' && node.argKey === 'this')
+  )
+    node = node.parent;
+  // SQLite treats IS TRUE as a truth test, and integer sort and group keys as column positions.
+  if (folded instanceof e.BooleanLiteral) return node.parent instanceof e.Is && node.argKey === 'expression';
+  return node.parent instanceof e.Ordered || node.parent instanceof e.Group;
+}
+
 /** Fold exact integers and identities that preserve SQL three-valued logic. */
 function fold(node: e.Expression): e.Expression {
   if (node.comments.length) return node;
@@ -89,9 +86,22 @@ function fold(node: e.Expression): e.Expression {
   if (!(node instanceof e.Binary)) return node;
   const { left, right } = node;
   if (node instanceof e.And || node instanceof e.Or) {
+    const constant = left instanceof e.BooleanLiteral ? left : right;
+    if (!(constant instanceof e.BooleanLiteral)) return node;
+    const other = left === constant ? right : left;
     const isAnd = node instanceof e.And;
-    if (left instanceof e.BooleanLiteral) return (left.args.this === isAnd ? right : left).copy();
-    if (right instanceof e.BooleanLiteral) return (right.args.this === isAnd ? left : right).copy();
+    const identity = constant.args.this === isAnd;
+    if (other instanceof e.BooleanLiteral || other instanceof e.Null)
+      return (identity ? other : constant).copy();
+    // Discarding a branch can remove an aggregate or change positional parameter bindings.
+    if (!identity) return node;
+    // A scalar such as 2 becomes 1 in SQLite's boolean expressions.
+    return isPredicate(other) ||
+      node.parent instanceof e.Where ||
+      node.parent instanceof e.Having ||
+      node.parent instanceof e.Qualify
+      ? other.copy()
+      : node;
   }
   const x = integer(left),
     y = integer(right);
@@ -114,7 +124,7 @@ export function simplify(input: e.Sql, options: AnalysisOptions = {}): e.Express
   const nodes = [...root.walk(false)].reverse();
   for (const node of nodes) {
     const folded = fold(node);
-    if (folded !== node) {
+    if (folded !== node && !changesLiteralMeaning(node, folded)) {
       if (node === root) root = folded;
       else node.replace(folded);
     }

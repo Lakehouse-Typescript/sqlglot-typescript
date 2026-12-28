@@ -1,12 +1,22 @@
 import * as e from './expressions.js';
+import { key, localNodes } from './scope.js';
 
 /** Evaluate window expressions before filtering. DISTINCT, sorting and pagination stay outside. */
 export function eliminateQualify(source: e.Select, warn: (reason: string) => void): e.Select {
   const inner = source.copy();
   const predicate = inner.child('qualify')!.child('this')!;
-  inner.set('qualify', undefined);
   const outer = new e.Select();
-  const used = new Set(inner.expressions.map((p) => p.outputName.toLowerCase()).filter(Boolean));
+  // Reserve input names before introducing helpers, including references later in ORDER BY.
+  const used = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const item of inner.expressions) {
+    const name = key(item.outputName);
+    if (used.has(name)) duplicates.add(name);
+    used.add(name);
+  }
+  for (const node of localNodes(inner)) if (node instanceof e.Column) used.add(key(node.name));
+  inner.set('qualify', undefined);
+  const outputs = new Map<string, e.Identifier>();
   const aliases = new Map<string, e.Identifier>();
   const unique = (base: string) => {
     let name = base;
@@ -24,23 +34,29 @@ export function eliminateQualify(source: e.Select, warn: (reason: string) => voi
     const expr = p instanceof e.Alias ? p.child('this')! : p;
     const alias =
       p instanceof e.Alias ? p.child('alias') : p instanceof e.Column ? p.child('this') : undefined;
-    const id = alias instanceof e.Identifier ? alias.copy() : unique('_col_' + i);
+    const rename = !(alias instanceof e.Identifier) || duplicates.has(key(alias.name));
+    const id = rename ? unique('_col_' + i) : alias.copy();
+    if (alias) outputs.set(key(alias.name), id);
     aliases.set(expr.sql(), id);
-    result.push(new e.Column({ this: id.copy() }));
-    return alias ? p : new e.Alias({ this: p.copy(), alias: id.copy() });
+    const column = new e.Column({ this: id.copy() });
+    result.push(rename && alias ? new e.Alias({ this: column, alias: alias.copy() }) : column);
+    return rename ? new e.Alias({ this: expr.copy(), alias: id.copy() }) : p;
   });
   const rewrite = (node: e.Expression): e.Expression => {
     if (node instanceof e.Query) return node.copy();
     if (!(node instanceof e.Window || node instanceof e.Column || node instanceof e.AggFunc)) return node;
-    if (node instanceof e.Column && !node.table && used.has(node.name.toLowerCase())) return node.copy();
+    if (node instanceof e.Column && !node.table) {
+      const output = outputs.get(key(node.name));
+      if (output) return new e.Column({ this: output.copy() });
+    }
     if (projectsStar && node instanceof e.Column) return new e.Column({ this: node.child('this')!.copy() });
     const signature = node.sql();
     let name = aliases.get(signature);
     if (!name) {
       if (projectsStar) warn('Expand the wildcard with a schema to hide columns introduced by QUALIFY');
-      if (node instanceof e.Column && !used.has(node.name.toLowerCase())) {
+      if (node instanceof e.Column && !outputs.has(key(node.name))) {
         name = node.child('this') as e.Identifier;
-        used.add(name.name.toLowerCase());
+        outputs.set(key(name.name), name);
         projections.push(node.copy());
       } else {
         name = unique(node instanceof e.Window ? '_w' : '_c');

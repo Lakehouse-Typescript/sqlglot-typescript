@@ -2,6 +2,7 @@ import type { Dialect } from './dialects.js';
 
 const types: Record<string, Record<string, string>> = {
   postgres: {
+    TINYINT: 'SMALLINT',
     DOUBLE: 'DOUBLE PRECISION',
     FLOAT: 'REAL',
     BINARY: 'BYTEA',
@@ -60,6 +61,8 @@ const types: Record<string, Record<string, string>> = {
   },
   oracle: { TEXT: 'CLOB', VARCHAR: 'VARCHAR2', INT: 'INT', BIGINT: 'NUMBER', DOUBLE: 'DOUBLE PRECISION' },
   clickhouse: {
+    TINYINT: 'Int8',
+    SMALLINT: 'Int16',
     DECIMAL: 'Decimal',
     INT: 'Int32',
     BIGINT: 'Int64',

@@ -1,6 +1,7 @@
 import * as e from './expressions.js';
 import { type ParseOptions } from './dialects.js';
 import { OptimizeError } from './errors.js';
+import { projections, outputName, indexColumns } from './projections.js';
 import { parseOne } from './parser.js';
 import { MappingSchema, tableName, type Schema } from './schema.js';
 
@@ -13,9 +14,12 @@ export interface Binding {
   alias: string;
   relation: e.Expression;
   columns?: string[];
+  columnIndex?: ReadonlyMap<string, number>;
+  declaredColumns?: e.Expression[];
   explicitColumns?: boolean;
   scope?: Scope;
   physical?: string;
+  physicalColumns?: string[];
 }
 
 export function key(name: string): string {
@@ -41,12 +45,17 @@ function aliases(relation: e.Expression): string[] | undefined {
     .map((c) => c.name);
   return names?.length ? names : undefined;
 }
+function withAliases(declared: string[] | undefined, names: string[]): string[] {
+  return declared ? declared.concat(names.slice(declared.length)) : names;
+}
+
 export function localNodes(node: e.Expression): IterableIterator<e.Expression> {
   return node.walk(false, (v) => v !== node && (v instanceof e.Query || v instanceof e.With));
 }
 export class Scope {
   readonly sources = new Map<string, Binding>();
   readonly using = new Set<string>();
+  readonly merged = new Map<string, Binding[]>();
   readonly branches: Scope[] = [];
   readonly subqueries = new Map<e.Expression, Scope>();
   readonly ctes = new Map<string, Binding>();
@@ -59,8 +68,7 @@ export class Scope {
     return [...localNodes(this.expression)].filter((v): v is e.Column => v instanceof e.Column);
   }
   get outputNames(): string[] {
-    if (this.branches.length) return this.branches[0]!.outputNames;
-    return this.expression.selects.map((item, i) => item.outputName || '_col_' + i);
+    return projections(this).map(outputName);
   }
   resolve(column: e.Column, validate = true): Binding[] {
     const qualifier = key(column.table);
@@ -69,12 +77,17 @@ export class Scope {
       ? [this.sources.get(qualifier)].filter((v) => v !== undefined)
       : [...this.sources.values()];
     const matches = candidates.filter(
-      (v) => !v.columns || column.isStar || v.columns.some((s) => key(s) === name || s === '*'),
+      (v) => !v.columnIndex || column.isStar || v.columnIndex.has(name) || v.columnIndex.has('*'),
     );
     if (!matches.length && this.parent && (!qualifier || !candidates.length))
       return this.parent.resolve(column, validate);
     if (validate && !matches.length) throw new OptimizeError('Unknown column ' + column.sql());
-    if (validate && matches.length > 1 && !this.using.has(name) && !column.isStar)
+    if (
+      validate &&
+      !column.isStar &&
+      (matches.some((v) => v.columnIndex?.get(name) === -1) ||
+        (matches.length > 1 && matches.some((v) => !this.merged.get(name)?.includes(v))))
+    )
       throw new OptimizeError('Ambiguous column ' + column.sql());
     return matches;
   }
@@ -113,7 +126,7 @@ export function buildScope(input: e.Sql, options: AnalysisOptions = {}): ScopeTr
         binding.explicitColumns = !!binding.columns;
         if (withNode?.args.recursive) ctes.set(name, binding);
         binding.scope = build(queryOf(cte.child('this')!), ctes);
-        binding.columns ??= binding.scope.outputNames;
+        binding.columns = withAliases(binding.columns, binding.scope.outputNames);
         scope.children.push(binding.scope);
         scope.ctes.set(name, binding);
         ctes.set(name, binding);
@@ -123,15 +136,14 @@ export function buildScope(input: e.Sql, options: AnalysisOptions = {}): ScopeTr
       const relations = [query.child('from')?.child('this')];
       for (const join of query.list('joins')) {
         relations.push(join.child('this'));
-        for (const id of join.list('using')) scope.using.add(key(id.name));
         for (const nested of join.list('nested')) relations.push(nested.child('this'));
       }
       for (const rel of relations) {
         if (!rel) continue;
         const alias = rel.alias || (rel instanceof e.Table ? rel.name : '') || '_q_' + scope.sources.size;
-        const source: Binding = { alias, relation: rel, columns: aliases(rel) };
-        source.explicitColumns = !!source.columns;
-        if (rel instanceof e.Subquery && rel.this instanceof e.Query) {
+        const declared = aliases(rel);
+        const source: Binding = { alias, relation: rel, explicitColumns: !!declared };
+        if (rel instanceof e.Values || (rel instanceof e.Subquery && rel.this instanceof e.Query)) {
           source.scope = build(queryOf(rel), ctes, rel.args.lateral ? scope : undefined);
           scope.children.push(source.scope);
         } else if (rel instanceof e.Table && rel.this instanceof e.Identifier) {
@@ -141,7 +153,8 @@ export function buildScope(input: e.Sql, options: AnalysisOptions = {}): ScopeTr
           if (cte) {
             source.scope = cte.scope;
             source.explicitColumns ||= cte.explicitColumns;
-            source.columns ??= cte.columns;
+            if (cte.explicitColumns) source.declaredColumns = cte.relation.child('alias')?.list('columns');
+            source.columns = cte.columns;
           } else if (sql !== undefined) {
             if (resolving.has(key(path))) throw new OptimizeError('Circular SQL source ' + path);
             resolving.add(key(path));
@@ -151,23 +164,57 @@ export function buildScope(input: e.Sql, options: AnalysisOptions = {}): ScopeTr
           } else {
             tables.push(rel);
             source.physical = path;
-            if (schema.get(path)) source.columns ??= schema.columnNames(path);
+            if (schema.get(path)) {
+              source.columns = schema.columnNames(path);
+              if (declared) source.physicalColumns = source.columns;
+            }
           }
         }
         source.columns ??= source.scope?.outputNames;
+        if (declared) source.columns = withAliases(declared, source.columns ?? []);
+        if (source.columns) source.columnIndex = indexColumns(source.columns);
+        if (rel.parent instanceof e.Join) {
+          const keys = new Set(rel.parent.list('using').map((id) => key(id.name)));
+          const previous = [...scope.sources.values()];
+          if (rel.parent.text('kind').includes('NATURAL')) {
+            for (const left of previous)
+              for (const field of left.columnIndex?.keys() ?? [])
+                if (field !== '*' && source.columnIndex?.has(field)) keys.add(field);
+          }
+          for (const field of keys) {
+            const hasField = (v: Binding) =>
+              !v.columnIndex || v.columnIndex.has(field) || v.columnIndex.has('*');
+            const left = previous.filter(hasField);
+            if (!left.length || !hasField(source)) {
+              if (options.validate !== false)
+                throw new OptimizeError('Unknown column ' + field + ' in USING');
+              continue;
+            }
+            scope.using.add(field);
+            scope.merged.set(field, [...left, source]);
+          }
+        }
         if (scope.sources.has(key(alias))) throw new OptimizeError('Duplicate table alias ' + alias);
         scope.sources.set(key(alias), source);
-      }
-      for (const sub of localNodes(query)) {
-        if (sub === query || !(sub instanceof e.Query) || relations.includes(sub)) continue;
-        const child = build(queryOf(sub), ctes, scope);
-        scope.subqueries.set(sub, child);
-        scope.children.push(child);
       }
     } else if (query instanceof e.Union || query instanceof e.Except || query instanceof e.Intersect) {
       for (const branch of [query.child('this')!, query.expression!]) {
         const child = build(queryOf(branch), ctes, parent);
         scope.branches.push(child);
+        scope.children.push(child);
+      }
+    }
+    if (query instanceof e.Select || query instanceof e.Values) {
+      for (const sub of localNodes(query)) {
+        if (
+          sub === query ||
+          !(sub instanceof e.Query) ||
+          sub.parent instanceof e.From ||
+          sub.parent instanceof e.Join
+        )
+          continue;
+        const child = build(queryOf(sub), ctes, scope);
+        scope.subqueries.set(sub, child);
         scope.children.push(child);
       }
     }
@@ -189,19 +236,18 @@ export function findTables(input: e.Sql, options: AnalysisOptions = {}): Set<str
   const tables = new Set<string>();
   for (const node of expression.findAll(e.Table)) {
     if (!(node.this instanceof e.Identifier)) continue;
-    if (!node.db) {
+    const source = node.parent instanceof e.From || node.parent instanceof e.Join || node.argKey === 'using';
+    if (source && !node.db) {
+      const name = key(node.name);
       let child: e.Expression = node;
       let shadowed = false;
       for (let p = node.parent; p; child = p, p = p.parent) {
-        const withNode = p.child('with');
-        if (!withNode) continue;
-        let visible = withNode.expressions;
-        if (child === withNode && !withNode.args.recursive) {
-          const cte = node.findAncestor(e.CTE);
-          const index = cte ? visible.indexOf(cte) : -1;
-          if (index >= 0) visible = visible.slice(0, index);
-        }
-        if (visible.some((c) => key(c.alias) === key(node.name))) {
+        const withNode = p instanceof e.With ? p : p.child('with');
+        if (!withNode || child === withNode) continue;
+        // Inside a nonrecursive WITH, only declarations before the containing CTE are visible.
+        const visible =
+          p === withNode && !p.args.recursive ? p.expressions.slice(0, child.index) : withNode.expressions;
+        if (visible.some((c) => c instanceof e.CTE && key(c.alias) === name)) {
           shadowed = true;
           break;
         }

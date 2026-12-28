@@ -5,20 +5,41 @@ import { precedence, binaryNames } from './operators.js';
 import { annotateTypes } from './types.js';
 import { qualify } from './optimizer.js';
 import { eliminateQualify } from './qualify-filter.js';
+import { alignByName } from './by-name.js';
+import { division, groupAll, sqliteFunction } from './portable.js';
 import { formatTime, typeName } from './transforms.js';
 
 export function generate(expression: e.Expression, options: GenerateOptions | DialectInput = {}): string {
   const generator = new Generator(options);
   const schema = generator.options.schema;
   if (
-    schema &&
-    !generator.dialect.supportsQualify &&
-    (expression instanceof e.Query || expression instanceof e.Create || expression instanceof e.Insert) &&
-    expression
-      .findAll(e.Select)
-      .some((select) => select.args.qualify && select.expressions.some((item) => item.isStar))
+    (schema || !generator.dialect.supportsQualify) &&
+    (expression instanceof e.Query || expression instanceof e.Create || expression instanceof e.Insert)
   ) {
-    expression = qualify(expression, { schema, validate: false });
+    const selects = expression.findAll(e.Select);
+    const expandStars =
+      !!schema &&
+      selects.some(
+        (select) =>
+          select.expressions.some((item) => item.isStar) &&
+          ((!generator.dialect.supportsQualify && select.args.qualify) ||
+            (generator.dialect.is('sqlite') &&
+              (select.child('group')?.expressions[0] instanceof e.Var ||
+                select.child('order')?.expressions[0]?.args.all ||
+                select.expressions.some(
+                  (p) => p.isStar && Object.keys((p instanceof e.Star ? p : p.child('this')!).args).length,
+                )))),
+      );
+    const resolveAliases =
+      !generator.dialect.supportsQualify &&
+      selects.some((select) => {
+        const filter = select.child('qualify');
+        if (filter?.text('read') !== 'duckdb') return false;
+        const aliases = new Set(select.expressions.map((p) => p.alias.toLowerCase()).filter(Boolean));
+        return filter.findAll(e.Column).some((col) => !col.table && aliases.has(col.name.toLowerCase()));
+      });
+    if (expandStars || resolveAliases)
+      expression = qualify(expression, { schema, validate: false, expandStars });
   }
   return generator.generate(schema ? annotateTypes(expression, { schema }) : expression);
 }
@@ -75,9 +96,10 @@ export class Generator {
     return nodes.map((node) => this.generate(node)).join(sep);
   }
   private string(value: string): string {
-    const s = this.dialect.backslash
+    let s = this.dialect.backslash
       ? value.replaceAll('\\', '\\\\').replaceAll('\n', '\\n').replaceAll('\r', '\\r')
       : value;
+    if (this.dialect.is('clickhouse')) s = s.replaceAll('\t', '\\t').replaceAll('\0', '\\0');
     const escaped = this.dialect.is('spark', 'spark2', 'hive', 'databricks', 'bigquery') ? "\\'" : "''";
     return "'" + s.replaceAll("'", escaped) + "'";
   }
@@ -86,6 +108,14 @@ export class Generator {
     return quote + value.replaceAll(close, close + close) + close;
   }
   generate(node: e.Expression): string {
+    if (
+      !node.parent &&
+      this.dialect.is('sqlite') &&
+      (node instanceof e.Query ||
+        ((node instanceof e.Insert || node instanceof e.Create) && node.expression instanceof e.Query)) &&
+      node.findAll(e.Union).some((union) => union.args.byName)
+    )
+      node = alignByName(node, this.options.schema, (reason) => this.unsupported(reason));
     let sql = this.render(node);
     if (node.args.apply && !(node instanceof e.Star))
       sql += ' APPLY(' + this.generate(node.child('apply')!) + ')';
@@ -129,6 +159,8 @@ export class Generator {
       const name = this.options.normalize && !n.quoted ? n.name.toLowerCase() : n.name;
       return n.quoted || this.options.identify ? this.quoted(name) : name;
     }
+    if (n instanceof e.Literal && a.numericSuffix && !d.is('generic') && a.read !== d.name)
+      this.unsupported('Preserving a dialect-specific numeric literal for ' + d.name);
     if (n instanceof e.Literal && a.prefix === 'R') return this.string(n.name);
     if (n instanceof e.Literal) return n.isString ? n.text('prefix') + this.string(n.name) : n.name;
     if (n instanceof e.Var) {
@@ -136,12 +168,21 @@ export class Generator {
         this.unsupported('Preserving vendor-specific SQL clause for ' + d.name);
       return n.name;
     }
-    if (n instanceof e.Placeholder) return n.name;
+    if (n instanceof e.Placeholder) {
+      if (!a.spark) return n.name;
+      const key = n.name.slice(1);
+      const spark = d.is('spark', 'spark2', 'hive', 'databricks');
+      if (!spark && !/[:.]/.test(key)) return n.name;
+      if (!spark && !d.is('generic')) this.unsupported('Preserving a qualified Hive variable for ' + d.name);
+      return '${' + key + '}';
+    }
     if (n instanceof e.Parameter)
       return a.type ? '{' + body() + ': ' + get('type') + '}' : n.text('prefix') + body();
     if (n instanceof e.Null) return 'NULL';
     if (n instanceof e.BooleanLiteral) return a.this ? 'TRUE' : 'FALSE';
     if (n instanceof e.Star) {
+      if (d.is('sqlite') && (a.apply || a.except || a.replace || a.rename))
+        this.unsupported('SQLite needs a schema to expand wildcard modifiers');
       if (n.args.apply) return '* APPLY(' + get('apply') + ')';
       const except = d.is('duckdb', 'snowflake') ? 'EXCLUDE' : 'EXCEPT';
       return (
@@ -154,13 +195,25 @@ export class Generator {
       );
     }
     if (n instanceof e.Column) return this.join(n.parts, '.');
-    if (n instanceof e.Table || n instanceof e.Subquery) {
-      const path =
-        n instanceof e.Subquery
-          ? this.block(body())
-          : d.is('bigquery') && n.parts.every((p) => p instanceof e.Identifier && p.quoted)
+    const relation = n.parent instanceof e.From || n.parent instanceof e.Join;
+    if (n instanceof e.Table || n instanceof e.Subquery || (n instanceof e.Values && (relation || a.alias))) {
+      let alias = n.child('alias');
+      let path: string;
+      if (n instanceof e.Table) {
+        path =
+          d.is('bigquery') && n.parts.every((p) => p instanceof e.Identifier && p.quoted)
             ? this.quoted(n.parts.map((p) => p.name).join('.'))
             : this.join(n.parts, '.');
+      } else {
+        const rows =
+          n instanceof e.Values ? this.clause('VALUES', this.join(n.expressions, ',' + this.nl)) : body();
+        const values =
+          n instanceof e.Values ? n : relation && n.this instanceof e.Values ? n.this : undefined;
+        if (values && !values.args.order && !values.args.limit && !values.args.offset && !values.args.fetch) {
+          path = this.valuesSource(values, rows, alias?.list('columns'));
+          if (d.is('sqlite')) alias = alias?.child('this');
+        } else path = this.block(rows);
+      }
       let version = '';
       if (a.version) {
         const prefix = d.is('spark', 'spark2', 'databricks') && a.versionKind !== 'SYSTEM_TIME' ? '' : 'FOR ';
@@ -172,12 +225,12 @@ export class Generator {
         version,
         !!a.final && 'FINAL',
         !!a.ordinality && 'WITH ORDINALITY',
-        !!a.alias && (d.is('oracle') ? '' : 'AS ') + get('alias'),
+        !!alias && (d.is('oracle') ? '' : 'AS ') + this.generate(alias),
         get('sample'),
         list('pivots', ' '),
         !!a.match && 'MATCH_RECOGNIZE (' + get('match') + ')',
       );
-      if (n instanceof e.Subquery) sql = this.modifiers(n, sql);
+      if (n instanceof e.Query) sql = this.modifiers(n, sql);
       return sql;
     }
     if (n instanceof e.TableAlias) return body() + (a.columns ? '(' + list('columns') + ')' : '');
@@ -202,11 +255,13 @@ export class Generator {
         this.nl +
         spaced(body(), get('alias'), !!a.columns && 'AS ' + list('columns'))
       );
-    if (n instanceof e.Pivot)
+    if (n instanceof e.Pivot) {
+      if (d.is('sqlite')) this.unsupported('SQLite does not support ' + n.text('name'));
       return spaced(
         n.text('name') + '(' + list() + ' FOR ' + get('field') + ' IN (' + list('values') + '))',
         !!a.alias && 'AS ' + get('alias'),
       );
+    }
     if (n instanceof e.Sample && a.amount) {
       const sample = d.is('clickhouse') ? 'SAMPLE ' + get('amount') : 'TABLESAMPLE (' + get('amount') + ')';
       return spaced(sample, !!a.offset && 'OFFSET ' + get('offset'));
@@ -217,6 +272,33 @@ export class Generator {
     if (n instanceof e.Where || n instanceof e.Having || n instanceof e.Qualify)
       return this.clause(n.key.toUpperCase(), body());
     if (n instanceof e.Group || n instanceof e.Order) {
+      if (
+        n instanceof e.Order &&
+        n.parent instanceof e.Query &&
+        n.expressions.length === 1 &&
+        n.expressions[0]?.args.all &&
+        d.is('sqlite', 'postgres', 'mysql')
+      ) {
+        const order = n.expressions[0];
+        if (!n.parent.selects.length || n.parent.selects.some((item) => item.isStar))
+          this.unsupported('Expand the wildcard with a schema before translating ORDER BY ALL');
+        else
+          return (
+            'ORDER BY ' +
+            n.parent.selects
+              .map((item, i) => {
+                // MySQL emulates NULL ordering with CASE, where ordinals are constants.
+                let value: e.Expression = e.Literal.number(i + 1);
+                if (d.is('mysql') && order.args.nullsFirst === !!order.args.desc) {
+                  if (item instanceof e.Alias) value = new e.Column({ this: item.child('alias')!.copy() });
+                  else if (item instanceof e.Column) value = item.copy();
+                  else this.unsupported('Use an output alias for MySQL NULL ordering in ORDER BY ALL');
+                }
+                return this.generate(order.copy().set('this', value));
+              })
+              .join(', ')
+          );
+      }
       const key =
         (n.argKey === 'sort' ? 'SORT' : n.key.toUpperCase()) + ' BY' + (a.distinct ? ' DISTINCT' : '');
       if (n instanceof e.Group && n.expressions.length === 1 && n.expressions[0] instanceof e.Var)
@@ -302,10 +384,17 @@ export class Generator {
       return 'ARRAY' + this.arguments(n.expressions.map((v) => this.generate(v)));
     }
     if (n instanceof e.Binary) return this.binary(n);
-    if (n instanceof e.Between) return body() + ' BETWEEN ' + get('low') + ' AND ' + get('high');
+    if (n instanceof e.Between)
+      return (
+        this.operand(n.child('this')!, 7) +
+        ' BETWEEN ' +
+        this.operand(n.child('low')!, 8) +
+        ' AND ' +
+        this.operand(n.child('high')!, 8)
+      );
     if (n instanceof e.In)
       return (
-        body() +
+        this.operand(n.child('this')!, 7) +
         ' IN ' +
         (a.query
           ? this.block(get('query'))
@@ -319,8 +408,10 @@ export class Generator {
       return d.is('clickhouse') && n.this instanceof e.Binary
         ? 'NOT (' + body() + ')'
         : 'NOT ' + this.operand(n.child('this')!, 5);
-    if (n instanceof e.Neg)
-      return (n.this instanceof e.Neg ? '- ' : '-') + this.operand(n.child('this')!, 12);
+    if (n instanceof e.Neg) {
+      const value = this.operand(n.child('this')!, 12);
+      return (value.startsWith('-') ? '- ' : '-') + value;
+    }
     if (n instanceof e.Exists) return 'EXISTS' + this.block(body());
     if (n instanceof e.Unary) return n.text('op') + this.operand(n.child('this')!, 12);
     if (n instanceof e.Case) {
@@ -381,7 +472,23 @@ export class Generator {
       return body() + ' FILTER(WHERE ' + get('expression') + ')';
     }
     if (n instanceof e.Cast) {
+      if (a.typeAsString && d.is('clickhouse')) return 'CAST(' + body() + ', ' + this.string(get('to')) + ')';
       let name = 'CAST';
+      if (d.is('sqlite') && n.args.read && n.args.read !== 'sqlite' && !(n instanceof e.TryCast)) {
+        const type = n.text('to');
+        if (type === 'DATE') return 'DATE(' + body() + ')';
+        if (type === 'TIMESTAMP') {
+          if (
+            n.this instanceof e.Literal &&
+            /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(n.this.name)
+          )
+            return body();
+          this.unsupported('Use an ISO timestamp literal for lossless timestamp conversion in SQLite');
+          return 'DATETIME(' + body() + ')';
+        }
+        if (type === 'TIMESTAMPTZ')
+          this.unsupported('Time zone aware casts require an explicit SQLite storage convention');
+      }
       if (
         n instanceof e.TryCast ||
         (n.args.permissive &&
@@ -413,6 +520,20 @@ export class Generator {
       else sql += this.nl + this.generate(join);
     }
     return sql;
+  }
+  private valuesSource(values: e.Values, rows: string, columns: e.Expression[] = []): string {
+    if (this.dialect.is('sqlite') && (columns.length || values.columnName(0) !== 'column1')) {
+      const width = values.expressions[0]?.expressions.length ?? 0;
+      if (columns.length > width) this.unsupported('More column aliases than VALUES fields');
+      // SQLite names the fields column1, column2, ... and accepts aliases on a SELECT list.
+      const fields = Array.from({ length: width }, (_, i) => {
+        const name = columns[i] ? this.generate(columns[i]!) : values.columnName(i);
+        return 'column' + (i + 1) + ' AS ' + name;
+      });
+      const select = this.clause('SELECT', fields.join(',' + this.nl)) + this.nl + 'FROM ' + this.block(rows);
+      return this.block(select);
+    }
+    return this.dialect.is('spark', 'spark2', 'databricks') ? rows : this.block(rows);
   }
   private query(n: e.Query): string {
     const a = n.args;
@@ -454,26 +575,71 @@ export class Generator {
       if (a.into) sql += this.nl + 'INTO ' + this.generate(n.child('into')!);
       if (a.from) sql += this.nl + 'FROM ' + this.sources(n);
       if (n.child('prewhere')) sql += this.nl + 'PREWHERE ' + this.generate(n.child('prewhere')!);
+      const windowFirst = this.dialect.is('duckdb') && a.windows && a.qualify;
       for (const key of ['where', 'group', 'having', 'qualify', 'sort']) {
-        if (n.child(key)) sql += this.nl + this.generate(n.child(key)!);
+        if (windowFirst && key === 'qualify') sql += this.nl + 'WINDOW ' + this.join(n.list('windows'));
+        const clause = n.child(key);
+        if (!clause) continue;
+        if (
+          key === 'group' &&
+          clause.text('read') === 'duckdb' &&
+          clause.expressions.length === 1 &&
+          clause.expressions[0] instanceof e.Var &&
+          clause.expressions[0].name === 'ALL' &&
+          this.dialect.is('sqlite', 'postgres', 'mysql', 'trino', 'bigquery')
+        ) {
+          const group = groupAll(n, (message) => this.unsupported(message));
+          if (group !== undefined) {
+            if (group) sql += this.nl + group;
+            continue;
+          }
+        }
+        sql += this.nl + this.generate(clause);
       }
       if (n.child('connect')) sql += this.nl + 'CONNECT BY ' + this.generate(n.child('connect')!);
-      if (a.windows) sql += this.nl + 'WINDOW ' + this.join(n.list('windows'));
+      if (a.windows && !windowFirst) sql += this.nl + 'WINDOW ' + this.join(n.list('windows'));
     } else if (n instanceof e.Values) {
       sql = this.clause('VALUES', this.join(n.expressions, ',' + this.nl));
-      if (n.child('alias')) sql = this.block(sql) + ' AS ' + this.generate(n.child('alias')!);
+      if (
+        (n.parent instanceof e.CTE ||
+          n.parent instanceof e.Union ||
+          n.parent instanceof e.Except ||
+          n.parent instanceof e.Intersect) &&
+        this.dialect.is(
+          'generic',
+          'spark',
+          'spark2',
+          'databricks',
+          'sqlite',
+          'duckdb',
+          'postgres',
+          'trino',
+          'presto',
+          'tsql',
+          'fabric',
+        )
+      ) {
+        sql = 'SELECT * FROM ' + this.valuesSource(n, sql) + ' AS _values';
+      } else if (this.dialect.is('sqlite') && (a.order || a.limit || a.offset || a.fetch))
+        sql = 'SELECT * FROM ' + this.block(sql);
     } else {
       const op = spaced(n.key.toUpperCase(), a.distinct === false && 'ALL', !!a.byName && 'BY NAME');
       const equalPrecedence = this.dialect.is('sqlite', 'oracle');
+      const sqlite = this.dialect.is('sqlite');
       const operand = (node: e.Expression, right: boolean) => {
         const compound = node instanceof e.Union || node instanceof e.Intersect || node instanceof e.Except;
+        // A bare ORDER BY or LIMIT applies to the whole compound query.
         const group =
-          compound &&
-          (right || (!equalPrecedence && n instanceof e.Intersect && !(node instanceof e.Intersect)));
+          (node.args.with && !(right && this.dialect.is('clickhouse'))) ||
+          node.args.order ||
+          node.args.limit ||
+          node.args.offset ||
+          node.args.fetch ||
+          (compound &&
+            (right || (!equalPrecedence && n instanceof e.Intersect && !(node instanceof e.Intersect))));
         const rendered = this.generate(node);
-        if (this.dialect.is('sqlite') && node instanceof e.Subquery) return 'SELECT * FROM ' + rendered;
         if (!group) return rendered;
-        return (this.dialect.is('sqlite') ? 'SELECT * FROM ' : '') + this.block(rendered);
+        return (sqlite ? 'SELECT * FROM ' : '') + this.block(rendered);
       };
       sql = operand(n.child('this')!, false) + this.nl + op + this.nl + operand(n.expression!, true);
     }
@@ -485,10 +651,41 @@ export class Generator {
       offset = n.child('offset'),
       fetch = n.child('fetch');
     const tsql = this.dialect.is('tsql', 'fabric');
+    const sqlite = this.dialect.is('sqlite');
+    if (
+      sqlite &&
+      n instanceof e.Subquery &&
+      (!n.parent ||
+        n.parent instanceof e.Union ||
+        n.parent instanceof e.Intersect ||
+        n.parent instanceof e.Except)
+    )
+      sql = 'SELECT * FROM ' + sql;
     if (order) sql += this.nl + this.generate(order);
     if (n.args.interpolate) sql += ' INTERPOLATE (' + this.join(n.list('interpolate')) + ')';
     if (n.child('limitBy')) sql += this.nl + this.generate(n.child('limitBy')!);
-    if (tsql && (offset || (limit && !(n instanceof e.Select)))) {
+    if (sqlite) {
+      if (fetch && (fetch.args.percent || fetch.args.ties))
+        this.unsupported('SQLite cannot preserve FETCH PERCENT or WITH TIES using LIMIT');
+      const amount = fetch?.expression ?? limit?.expression;
+      const all =
+        (amount instanceof e.Var ||
+          (amount instanceof e.Column && !amount.table && !amount.child('this')?.args.quoted)) &&
+        amount.name.toUpperCase() === 'ALL';
+      // The comma form retains the order of anonymous parameter bindings.
+      if (
+        offset &&
+        amount &&
+        (limit?.args.offsetFirst || (fetch?.find(e.Placeholder) && offset.find(e.Placeholder)))
+      ) {
+        sql += this.nl + 'LIMIT ' + this.generate(offset.expression!) + ', ' + this.generate(amount);
+      } else {
+        if (fetch) sql += this.nl + 'LIMIT ' + (fetch.expression ? this.generate(fetch.expression) : '1');
+        else if (limit && !all) sql += this.nl + this.generate(limit);
+        else if (offset) sql += this.nl + 'LIMIT -1';
+        if (offset) sql += this.nl + this.generate(offset);
+      }
+    } else if (tsql && (offset || (limit && !(n instanceof e.Select)))) {
       if (!order) sql += this.nl + 'ORDER BY (SELECT NULL)';
       sql += this.nl + (offset ? this.generate(offset) : 'OFFSET 0') + ' ROWS';
       if (limit) sql += this.nl + 'FETCH NEXT ' + this.generate(limit.expression!) + ' ROWS ONLY';
@@ -501,17 +698,16 @@ export class Generator {
         : [tsql ? undefined : limit, offset];
       for (const item of items) if (item) sql += this.nl + this.generate(item);
     }
-    if (fetch) sql += this.nl + this.generate(fetch);
+    if (fetch && !sqlite) sql += this.nl + this.generate(fetch);
     if (n.args.settings) sql += this.nl + 'SETTINGS ' + this.join(n.list('settings'));
     if (n.child('format')) sql += this.nl + 'FORMAT ' + this.generate(n.child('format')!);
     if (n.child('lock')) sql += this.nl + 'FOR ' + this.generate(n.child('lock')!);
     return sql;
   }
-  private operand(n: e.Expression, min: number): string {
-    const sql = this.generate(n);
+  private operand(n: e.Expression, min: number, sql = this.generate(n)): string {
     const power =
       n instanceof e.Binary
-        ? precedence.get(n.text('op') || binaryNames[n.key]!)
+        ? precedence(n.text('op') || binaryNames[n.key]!, this.dialect)
         : n instanceof e.Not
           ? 5
           : n instanceof e.Between || n instanceof e.In
@@ -521,10 +717,14 @@ export class Generator {
   }
   private binary(n: e.Binary): string {
     const op = n.text('op') || binaryNames[n.key]!;
-    const power = precedence.get(op) ?? 0;
+    const power = precedence(op, this.dialect) ?? 0;
     const left = this.operand(n.left, power);
     const right = this.operand(n.right, power + (['AND', 'OR'].includes(op) ? 0 : 1));
     const d = this.dialect;
+    if (op === '/' || op === '//') {
+      const translated = division(n, d, left, right, (message) => this.unsupported(message));
+      if (translated) return translated;
+    }
     let sql: string;
     if (n.args.isNot) sql = left + ' IS NOT ' + right;
     else if (
@@ -588,6 +788,14 @@ export class Generator {
     const values = this.join(n.expressions);
     if (n.args.quoted) return this.quoted(n.name);
     if (
+      n.args.clickhouse &&
+      !d.is('clickhouse', 'generic') &&
+      (n.name === 'NULLABLE' || n.name === 'LOWCARDINALITY') &&
+      n.expressions.length === 1 &&
+      n.findAncestor(e.Cast)
+    )
+      return values;
+    if (
       d.is('clickhouse') &&
       n.parent instanceof e.Cast &&
       !n.args.clickhouse &&
@@ -617,6 +825,10 @@ export class Generator {
     const [x, y, z] = args;
     const spark = d.is('spark', 'spark2', 'hive', 'databricks');
     const presto = d.is('presto', 'trino', 'athena', 'dune');
+    if (d.is('sqlite') && !n.args.prefix && !n.args.quotedName) {
+      const translated = sqliteFunction(n, args, (message) => this.unsupported(message));
+      if (translated) return translated;
+    }
     if (n.args.side)
       return (
         'TRIM(' +
@@ -692,8 +904,19 @@ export class Generator {
           ')'
         );
       if (spark && unit === 'DAY') args[1] = interval.name;
-    } else if (name === 'CONCAT' && args.length > 1 && d.is('sqlite')) return args.join(' || ');
-    else if (name === 'RAND' && d.is('postgres', 'duckdb', 'sqlite')) name = 'RANDOM';
+    } else if (name === 'STRFTIME' && n.text('read') === 'sqlite' && !d.is('sqlite', 'generic')) {
+      this.unsupported('SQLite STRFTIME with an implicit date or modifiers requires an explicit translation');
+    } else if (
+      name === 'CONCAT' &&
+      args.length &&
+      d.is('sqlite') &&
+      !['sqlite', 'postgres', 'duckdb', 'tsql', 'fabric'].includes(n.text('read'))
+    ) {
+      // Native CONCAT skips NULLs. The concatenation operator propagates them.
+      if (args.length === 1) return 'CAST(' + x + ' AS TEXT)';
+      const power = precedence('||', d)!;
+      return '(' + args.map((arg, i) => this.operand(n.expressions[i]!, power, arg)).join(' || ') + ')';
+    } else if (name === 'RAND' && d.is('postgres', 'duckdb', 'sqlite')) name = 'RANDOM';
     else if (name === 'RANDOM' && (spark || d.is('mysql', 'bigquery'))) name = 'RAND';
     if (n.args.bare) return name;
     if (n.args.isNull && d.is('bigquery')) name = 'IFNULL';

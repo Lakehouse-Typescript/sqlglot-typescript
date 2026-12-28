@@ -59,7 +59,10 @@ export class MappingSchema {
   getColumnType(table: string | Table, column: string): string {
     const fields = this.get(table);
     if (!fields) return 'UNKNOWN';
-    for (const [name, type] of fields) if (normalize(name) === normalize(column)) return type;
+    const exact = fields.get(column);
+    if (exact !== undefined) return exact;
+    const key = normalize(column);
+    for (const [name, type] of fields) if (normalize(name) === key) return type;
     return 'UNKNOWN';
   }
 }

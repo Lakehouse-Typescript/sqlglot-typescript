@@ -33,6 +33,12 @@ const tokens = tokenize(sql, 'postgres');
 
 Token and node offsets use zero-based UTF-16 ranges with an exclusive end. Lines and Unicode character columns start at one. `ParseError.errors` includes offsets, highlighted text, context, line and column. `TokenError` extends `ParseError`. `UnsupportedError` represents a reported generation constraint in strict mode.
 
+Spark, Spark 2, Databricks and Hive accept both `$region` and `${region}` as editable `exp.Placeholder` nodes. Their generators emit the braced spelling. Qualified Hive variables such as `${hiveconf:region}` keep the full configuration key. Use `unsupportedLevel: 'raise'` to flag them when translating to a different dialect family.
+
+Spark-family numeric suffixes become typed expressions. For example, `1L` becomes `CAST(1 AS BIGINT)` and `1.20BD` retains its decimal scale. The parser keeps the original spelling for values outside the supported range. Strict translation flags these values when the target dialect changes.
+
+ClickHouse accepts a type string in `CAST(x, 'Nullable(Int8)')`. The `to` child remains an editable `exp.DataType`. The ClickHouse generator renders the updated type as a string, and PostgreSQL renders this example as `CAST(x AS SMALLINT)`.
+
 ## Traversal and changes
 
 The default walk is breadth-first. Pass `false` for depth-first traversal. Each child records its `parent`, `argKey` and list `index`. Read a single child through `child(key)` and a list through `list(key)`. Use `set`, `append`, `replace` and `pop` to maintain parent pointers.
@@ -59,6 +65,15 @@ A schema accepts column-type mappings, column-name arrays or nested catalog and 
 
 `lineage(name, sql)` returns a graph with `downstream` dependencies and a deduplicated list of physical `leaves`. A zero-based number selects a projection by position. Pass `null` for a map of output names. Supply `sources` to trace a named SQL model through its definition. Lineage tracks values used by the projection. Use `findTables` for statement-wide table dependencies including write targets.
 
+With a schema, `buildScope` and `lineage` count individual columns in a wildcard. Ordinary unions align columns by position. `UNION BY NAME` matches each output to the branches that supply its name. A numeric position also distinguishes columns with repeated labels.
+
+```ts
+const sql = 'SELECT * FROM current_orders UNION ALL SELECT * FROM archived_orders';
+const schema = { current_orders: ['id', 'total'], archived_orders: ['order_id', 'amount'] };
+console.log(lineage(1, sql, { schema }).leaves);
+// [ 'current_orders.total', 'archived_orders.amount' ]
+```
+
 `qualify` resolves columns against source aliases. `optimize` applies qualification when a schema is given, then simplifies arithmetic and predicates. Set `expandStars: false` to keep wildcard projections. `validate: false` allows unresolved references during exploratory analysis.
 
 For `INSERT ... SELECT` and `CREATE ... AS SELECT`, qualification and optimization return the whole statement. A CTE's declared column names take precedence over the names inside its query.
@@ -75,6 +90,18 @@ const rows = execute('SELECT id FROM events WHERE id >= ? ORDER BY id', {
   parameters: [2],
 });
 // [{ id: 2 }]
+```
+
+SQLite translations of DuckDB `UNION BY NAME` align the columns in their first-seen order and fill missing fields with `NULL`. Give computed expressions unique aliases and supply a schema for table wildcards. The executor can also infer those column names from input rows.
+
+For inline data, a `VALUES` alias list assigns names by position. SQLite translations preserve those names and the order of bound values.
+
+```ts
+const items = execute('SELECT sku FROM (VALUES (?, 2), (?, 1)) AS v(sku, qty) ORDER BY qty', {
+  read: 'duckdb',
+  parameters: ['apple', 'pear'],
+});
+// [{ sku: 'pear' }, { sku: 'apple' }]
 ```
 
 The optional Node entry point uses a fresh SQLite database for each call. It accepts a single query. Supply a schema for empty tables and `readBigInts: true` for exact integer results. SQLite defines execution semantics, available SQL functions and data conversions. Use trusted SQL and bind values through `parameters`.

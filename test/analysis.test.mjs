@@ -43,6 +43,34 @@ test('table discovery respects nested CTE visibility, shadowing and physical nam
   assert.deepEqual([...findTables('INSERT INTO target SELECT * FROM input')].sort(), ['input', 'target']);
 });
 
+test('nested WITH clauses respect the declaration order at each level', () => {
+  const nested = 'WITH c AS (WITH x AS (SELECT * FROM c) SELECT * FROM x) SELECT * FROM c';
+  assert.deepEqual([...findTables(nested)], ['c']);
+  assert.deepEqual([...findTables(nested.replace('WITH c', 'WITH RECURSIVE c'))], []);
+  assert.deepEqual(
+    [
+      ...findTables(`WITH a AS (SELECT * FROM t),
+      b AS (WITH x AS (SELECT * FROM a JOIN c ON TRUE) SELECT * FROM x),
+      c AS (SELECT * FROM u) SELECT * FROM b`),
+    ].sort(),
+    ['c', 't', 'u'],
+  );
+  assert.deepEqual([...findTables('WITH 1 AS x SELECT * FROM x', { read: 'clickhouse' })], ['x']);
+});
+
+test('CTE names hide source references and preserve physical write targets', () => {
+  for (const sql of [
+    'INSERT INTO dst SELECT * FROM src',
+    'SELECT * INTO dst FROM src',
+    'UPDATE dst SET id = src.id FROM src',
+    'DELETE FROM dst USING src WHERE dst.id = src.id',
+    'MERGE INTO dst USING src ON dst.id = src.id WHEN MATCHED THEN DELETE',
+  ]) {
+    const query = 'WITH dst AS (SELECT * FROM input), src AS (SELECT * FROM dst) ' + sql;
+    assert.deepEqual([...findTables(query)].sort(), ['dst', 'input'], sql);
+  }
+});
+
 test('column lineage follows projections through CTEs and joins without mutating the tree', () => {
   const ast = parseOne(query);
   const before = ast.sql();

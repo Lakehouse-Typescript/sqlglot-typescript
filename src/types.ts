@@ -1,13 +1,9 @@
 import * as e from './expressions.js';
+import { indexColumns, physicalColumn, projections, unionKey } from './projections.js';
 import { buildScope, expressionOf, key, localNodes, type AnalysisOptions, type Scope } from './scope.js';
 
-function infer(node: e.Expression): string | undefined {
-  const left = node.child('this')?.type;
-  if (node instanceof e.Alias || node instanceof e.Paren || node instanceof e.Neg || node instanceof e.Window)
-    return left;
-  if (node instanceof e.Literal)
-    return node.isString ? 'TEXT' : /^-?\d+$/.test(node.name) ? 'BIGINT' : 'DOUBLE';
-  if (
+export function isPredicate(node: e.Expression): boolean {
+  return (
     node instanceof e.BooleanLiteral ||
     node instanceof e.Not ||
     node instanceof e.Between ||
@@ -15,8 +11,16 @@ function infer(node: e.Expression): string | undefined {
     node instanceof e.Exists ||
     (node instanceof e.Binary &&
       ['and', 'or', 'eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'like', 'ilike', 'is'].includes(node.key))
-  )
-    return 'BOOLEAN';
+  );
+}
+
+function infer(node: e.Expression): string | undefined {
+  const left = node.child('this')?.type;
+  if (node instanceof e.Alias || node instanceof e.Paren || node instanceof e.Neg || node instanceof e.Window)
+    return left;
+  if (node instanceof e.Literal)
+    return node.isString ? 'TEXT' : /^-?\d+$/.test(node.name) ? 'BIGINT' : 'DOUBLE';
+  if (isPredicate(node)) return 'BOOLEAN';
   if (node instanceof e.Cast) return node.child('to')?.sql();
   if (node instanceof e.ArrayExpr && !node.args.map && !node.args.dictionary)
     return 'ARRAY<' + (node.expressions[0]?.type ?? 'UNKNOWN') + '>';
@@ -39,21 +43,30 @@ function infer(node: e.Expression): string | undefined {
   return undefined;
 }
 
+// Internally, null is an untyped SQL NULL. An unknown type still prevents a safe rewrite.
+type OutputType = string | null | undefined;
+
+function mergeTypes(x: OutputType, y: OutputType): OutputType {
+  if (x === null) return y;
+  return y === null || x === y ? x : undefined;
+}
+
 function fieldType(
   scope: Scope,
   col: e.Column,
   schema: ReturnType<typeof buildScope>['schema'],
-): string | undefined {
+  types: Map<Scope, OutputType[]>,
+): OutputType {
   const matches = scope.resolve(col, false);
   if (matches.length !== 1) return undefined;
   const source = matches[0]!;
   if (source.physical) {
-    const type = schema.getColumnType(source.physical, col.name);
+    const type = schema.getColumnType(source.physical, physicalColumn(source, col.name));
     return type === 'UNKNOWN' ? undefined : type;
   }
   if (source.scope) {
-    const index = source.columns?.findIndex((name) => key(name) === key(col.name)) ?? -1;
-    return source.scope.expression.selects[index]?.type;
+    const index = source.columnIndex?.get(key(col.name)) ?? -1;
+    return types.get(source.scope)?.[index];
   }
   return undefined;
 }
@@ -65,11 +78,50 @@ export function annotateTypes(input: e.Sql, options: AnalysisOptions = {}): e.Ex
     expr instanceof e.Query ||
     ((expr instanceof e.Insert || expr instanceof e.Create) && expr.expression instanceof e.Query)
   ) {
-    const { statement, scopes, schema } = buildScope(expr, options);
+    const { statement, scopes, schema, root } = buildScope(expr, { ...options, validate: false });
+    const types = new Map<Scope, OutputType[]>();
+    const nullColumns = new WeakSet<e.Expression>();
+    const outputType = (node: e.Expression | undefined): OutputType => {
+      while (node instanceof e.Alias || node instanceof e.Paren) node = node.child('this');
+      return node instanceof e.Null || (node && nullColumns.has(node)) ? null : node?.type;
+    };
     for (const scope of scopes) {
-      for (const node of [...localNodes(scope.expression)].reverse()) {
-        if (node instanceof e.Query) continue;
-        node.type = node instanceof e.Column ? fieldType(scope, node, schema) : infer(node);
+      const annotate = (expr: e.Expression) => {
+        for (const node of [...localNodes(expr)].reverse()) {
+          if (node instanceof e.Query) continue;
+          const type = node instanceof e.Column ? fieldType(scope, node, schema, types) : infer(node);
+          if (type === null) nullColumns.add(node);
+          node.type = type ?? undefined;
+        }
+      };
+      annotate(scope.expression);
+      if (scope === root) continue;
+      if (scope.branches.length) {
+        const [left, right] = scope.branches;
+        const byName = scope.expression.args.byName;
+        const names = byName ? indexColumns(left!.outputNames, unionKey) : undefined;
+        const other = byName ? indexColumns(right!.outputNames, unionKey) : undefined;
+        types.set(
+          scope,
+          scope.outputNames.map((name, index) => {
+            const a = names ? (names.get(unionKey(name)) ?? -1) : index;
+            const b = other ? (other.get(unionKey(name)) ?? -1) : index;
+            const x = types.get(left!)?.[a],
+              y = types.get(right!)?.[b];
+            return a < 0 ? y : b < 0 ? x : mergeTypes(x, y);
+          }),
+        );
+      } else {
+        types.set(
+          scope,
+          projections(scope).map(({ expression: item, values }) => {
+            if (values)
+              return values.reduce<OutputType>((type, value) => mergeTypes(type, outputType(value)), null);
+            // Generated wildcard columns are separate from the annotated SQL tree.
+            if (!item.parent) annotate(item);
+            return outputType(item);
+          }),
+        );
       }
     }
     return statement;

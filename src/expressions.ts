@@ -393,7 +393,16 @@ export class Select extends Query {
 export class Union extends Query {}
 export class Except extends Query {}
 export class Intersect extends Query {}
-export class Values extends Query {}
+export class Values extends Query {
+  columnName(index: number): string {
+    const read = this.text('read');
+    if (read === 'duckdb') return 'col' + index;
+    return (['spark', 'spark2', 'databricks'].includes(read) ? 'col' : 'column') + (index + 1);
+  }
+  override get namedSelects(): string[] {
+    return (this.expressions[0]?.expressions ?? []).map((_, i) => this.columnName(i));
+  }
+}
 export class Subquery extends Query {}
 export class Block extends Expression {}
 export class From extends Expression {}

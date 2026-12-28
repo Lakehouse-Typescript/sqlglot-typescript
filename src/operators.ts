@@ -1,3 +1,5 @@
+import type { Dialect } from './dialects.js';
+
 // Larger values bind more tightly. The same table drives parsing and printing.
 const groups = [
   ['->', '=>', ':='],
@@ -35,7 +37,18 @@ const groups = [
   ['AT TIME ZONE', 'COLLATE'],
   ['->>', '#>', '#>>', ':'],
 ];
-export const precedence = new Map(groups.flatMap((ops, i) => ops.map((op) => [op, i + 1] as const)));
+const powers = new Map(groups.flatMap((ops, i) => ops.map((op) => [op, i + 1] as const)));
+export function isJsonArrow(dialect: Dialect): boolean {
+  return dialect.is('postgres', 'mysql', 'sqlite', 'redshift');
+}
+export function precedence(op: string, dialect: Dialect): number | undefined {
+  if (op === '||') {
+    if (dialect.is('mysql')) return powers.get('OR');
+    if (dialect.is('sqlite')) return 11;
+  }
+  if (op === '->' && isJsonArrow(dialect)) return 12;
+  return powers.get(op);
+}
 export const binaryNames: Record<string, string> = {
   and: 'AND',
   or: 'OR',

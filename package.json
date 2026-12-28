@@ -57,7 +57,8 @@
     "examples",
     "scripts/parity.mjs",
     "scripts/repositories.mjs",
-    "scripts/engines.mjs"
+    "scripts/engines.mjs",
+    "scripts/duckdb-sqlite.mjs"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
@@ -70,6 +71,7 @@
     "format": "prettier --write src scripts test/*.mjs examples",
     "format:check": "prettier --check src scripts test/*.mjs examples",
     "example": "npm run build && node examples/orders.mjs",
+    "test:duckdb-sqlite": "npm run build && node scripts/duckdb-sqlite.mjs",
     "test:engines": "npm run build && node scripts/engines.mjs"
   },
   "devDependencies": {

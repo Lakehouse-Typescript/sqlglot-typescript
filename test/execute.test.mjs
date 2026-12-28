@@ -113,3 +113,132 @@ test('schema-aware QUALIFY preserves wildcard output without exposing helper col
     expected,
   );
 });
+
+test('division follows the source dialect through parsing, optimization and serialization', async () => {
+  const { parseOne, Expression } = await import('../dist/index.js');
+  const read = 'duckdb';
+  const sql =
+    'SELECT id, price / qty AS ratio, price // qty AS truncated, 100 * qty / price AS pct FROM orders ORDER BY id';
+  const rows = [
+    { id: 1, price: 5, qty: 2 },
+    { id: 2, price: -7, qty: 4 },
+    { id: 3, price: null, qty: 4 },
+  ];
+  const expected = [
+    { id: 1, ratio: 2.5, truncated: 2, pct: 40 },
+    { id: 2, ratio: -1.75, truncated: -1, pct: -400 / 7 },
+    { id: 3, ratio: null, truncated: null, pct: null },
+  ];
+  const parsed = parseOne(sql, read);
+  for (const tree of [parsed, Expression.load(parsed.dump()), optimize(parsed)])
+    assert.deepEqual(
+      execute(tree, {
+        tables: { orders: rows },
+        schema: { orders: { id: 'INT', price: 'INT', qty: 'INT' } },
+      }),
+      expected,
+    );
+  assert.deepEqual(execute('SELECT 5 / 2 AS x, 20 / (5 / 2) AS y', { read }), [{ x: 2.5, y: 8 }]);
+  assert.deepEqual(execute('SELECT 5 / 2 AS x', { read: 'sqlite' }), [{ x: 2 }]);
+  assert.deepEqual(transpile('SELECT 5 / 2, -5 / 2', { read: 'postgres', write: 'duckdb' }), [
+    'SELECT 5 // 2, -5 // 2',
+  ]);
+  assert.deepEqual(
+    transpile('SELECT price / qty FROM orders', {
+      read: 'postgres',
+      write: 'duckdb',
+      schema: { orders: { price: 'INT', qty: 'INT' } },
+    }),
+    ['SELECT price // qty FROM orders'],
+  );
+  assert.throws(
+    () =>
+      transpile('SELECT price / qty FROM orders', {
+        read: 'postgres',
+        write: 'duckdb',
+        unsupportedLevel: 'raise',
+      }),
+    /operand types/,
+  );
+  for (const expr of ['5 / 0', '5 / (0)', '5 // (-0)'])
+    assert.throws(() => execute('SELECT ' + expr, { read }), /division by zero/);
+});
+
+test('DuckDB aggregate dimensions, wildcard exclusion and ORDER BY ALL execute on SQLite', () => {
+  const read = 'duckdb';
+  const sql =
+    'SELECT id, SUM(price) / SUM(qty) AS mean, COUNTIF(qty > 1) AS n FROM orders GROUP BY ALL ORDER BY ALL DESC';
+  assert.deepEqual(execute(sql, { tables, read }), [
+    { id: 2, mean: 20, n: 0 },
+    { id: 1, mean: 25 / 3, n: 1 },
+  ]);
+  assert.deepEqual(execute('SELECT SUM(qty) AS n FROM orders GROUP BY ALL', { read, tables }), [{ n: 4 }]);
+  assert.deepEqual(
+    execute('SELECT * EXCLUDE (price) FROM orders GROUP BY ALL ORDER BY ALL', { read, tables }),
+    [
+      { id: 1, qty: 1 },
+      { id: 1, qty: 2 },
+      { id: 2, qty: 1 },
+    ],
+  );
+  assert.throws(
+    () =>
+      transpile('SELECT * EXCLUDE (price) FROM orders', { read, write: 'sqlite', unsupportedLevel: 'raise' }),
+    /schema/,
+  );
+  assert.throws(
+    () =>
+      transpile('SELECT * FROM orders GROUP BY ALL', { read, write: 'sqlite', unsupportedLevel: 'raise' }),
+    /wildcard/,
+  );
+  assert.deepEqual(execute('SELECT COUNTIF(NULL) AS n', { read }), [{ n: null }]);
+  assert.deepEqual(execute('SELECT 3 AS x UNION ALL SELECT 2 AS x ORDER BY ALL', { read }), [
+    { x: 2 },
+    { x: 3 },
+  ]);
+  assert.deepEqual(
+    execute('SELECT id FROM orders QUALIFY ROW_NUMBER() OVER (ORDER BY price) = 1 ORDER BY ALL', {
+      read,
+      tables,
+    }),
+    [{ id: 1 }],
+  );
+});
+
+test('conditional counts, safe arithmetic and calendar expressions use native SQLite operations', () => {
+  assert.deepEqual(
+    execute(
+      'SELECT COUNTIF(qty > 1) AS n, SAFE_DIVIDE(5, 2) AS ratio, SAFE_DIVIDE(3, 0) AS empty FROM orders',
+      { read: 'bigquery', tables },
+    ),
+    [{ n: 1, ratio: 2.5, empty: null }],
+  );
+  assert.deepEqual(
+    execute(
+      "SELECT DATE_TRUNC('month', TIMESTAMP '2026-12-28 17:34:55') AS m, EXTRACT(YEAR FROM DATE '2026-12-28') AS y",
+      { read: 'postgres' },
+    ),
+    [{ m: '2026-12-01 00:00:00', y: 2026 }],
+  );
+  assert.deepEqual(execute("SELECT DATE_TRUNC(DATE '2026-02-12', MONTH) AS m", { read: 'bigquery' }), [
+    { m: '2026-02-01' },
+  ]);
+  assert.deepEqual(
+    execute('SELECT EXTRACT(MONTH FROM created) AS m FROM orders', {
+      read: 'duckdb',
+      tables: { orders: [{ created: '2026-02-12' }, { created: null }] },
+    }),
+    [{ m: 2 }, { m: null }],
+  );
+  assert.throws(
+    () => execute("SELECT DATE_TRUNC('millennium', created) FROM orders", { read: 'postgres', tables }),
+    /date part/,
+  );
+  const messages = [];
+  transpile("SELECT DATE_TRUNC('millennium', created) FROM orders", {
+    read: 'postgres',
+    write: 'sqlite',
+    onWarning: (m) => messages.push(m),
+  });
+  assert.equal(messages.length, 1);
+});

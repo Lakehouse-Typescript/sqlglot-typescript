@@ -3,9 +3,18 @@ import { Dialect, reading, type DialectInput, type ParseOptions } from './dialec
 import { ParseError } from './errors.js';
 import { tokenize, type Token } from './tokenizer.js';
 import { parseTime } from './transforms.js';
-import { precedence } from './operators.js';
+import { isJsonArrow, precedence } from './operators.js';
 
 const words = (list: string) => new Set(list.split(' '));
+const sparkNumericTypes: Record<string, string> = {
+  L: 'BIGINT',
+  S: 'SMALLINT',
+  Y: 'TINYINT',
+  F: 'FLOAT',
+  D: 'DOUBLE',
+  BD: 'DECIMAL',
+};
+const integerBoundaries: Record<string, string> = { L: '9223372036854775808', S: '32768', Y: '128' };
 const clauses = words(
   'SELECT FROM WHERE GROUP HAVING QUALIFY WINDOW ORDER LIMIT OFFSET FETCH UNION EXCEPT INTERSECT INTO RETURNING DISTRIBUTE SORT CLUSTER FOR SETTINGS PREWHERE',
 );
@@ -123,6 +132,8 @@ class Reader {
   private mark<T extends e.Expression>(node: T, start: number): T {
     const first = this.tokens[start]!;
     const last = this.peek(-1)!;
+    if (node instanceof e.Cast && ['DATE', 'TIMESTAMP', 'TIMESTAMPTZ'].includes(node.text('to')))
+      node.set('read', this.dialect.name);
     node.meta = { start: first.start, end: last.end, line: first.line, col: first.col };
     for (const t of [first, last]) {
       if (t.comments.length && !this.comments.has(t)) {
@@ -267,13 +278,20 @@ class Reader {
         ),
       );
     }
-    if (this.take('LIMIT')) {
-      const amount = this.expr();
-      if (this.take(',')) {
+    const parseLimit = (allowOffset: boolean) => {
+      const start = this.index;
+      let amount =
+        this.key(1) !== '.' && this.take('ALL') ? this.mark(new e.Var({ this: 'ALL' }), start) : this.expr();
+      if (allowOffset && this.take(',')) {
         left.set('offset', new e.Offset({ expression: amount }));
-        left.set('limit', new e.Limit({ expression: this.expr() }));
-      } else left.set('limit', new e.Limit({ expression: amount }));
-    }
+        amount = this.expr();
+      }
+      const limit = new e.Limit({ expression: amount });
+      if (left.child('offset')?.find(e.Placeholder) && amount.find(e.Placeholder))
+        limit.set('offsetFirst', true);
+      left.set('limit', limit);
+    };
+    if (this.take('LIMIT')) parseLimit(true);
     if (this.take('OFFSET')) {
       left.set('offset', new e.Offset({ expression: this.expr() }));
       if (this.is('ROW', 'ROWS')) this.next();
@@ -294,7 +312,7 @@ class Reader {
     }
     if (this.take('LIMIT')) {
       if (left.args.limit) this.fail('Duplicate LIMIT');
-      left.set('limit', new e.Limit({ expression: this.expr() }));
+      parseLimit(false);
     }
     if (this.take('FETCH')) {
       if (!this.is('FIRST', 'NEXT')) this.fail('Expected FIRST or NEXT');
@@ -330,6 +348,7 @@ class Reader {
     }
     if (this.take('VALUES')) {
       return new e.Values({
+        read: this.dialect.name,
         expressions: this.csv(
           () =>
             new e.Tuple({
@@ -404,7 +423,19 @@ class Reader {
         this.is('WITH') && ['ROLLUP', 'CUBE', 'TOTALS'].includes(this.key(1))
           ? (this.next(), this.next().kw)
           : undefined;
-      select.set('group', this.mark(new e.Group({ expressions, distinct, modifier, extra }), groupStart));
+      select.set(
+        'group',
+        this.mark(
+          new e.Group({
+            expressions,
+            distinct,
+            modifier,
+            extra,
+            ...(expressions[0] instanceof e.Var && { read: this.dialect.name }),
+          }),
+          groupStart,
+        ),
+      );
     }
     const havingStart = this.index;
     if (this.take('HAVING'))
@@ -421,6 +452,9 @@ class Reader {
           return new e.Window({ this: name, spec: this.window(), definition: true });
         }),
       );
+    if (select.args.windows && !select.args.qualify && this.take('QUALIFY'))
+      select.set('qualify', new e.Qualify({ this: this.expr() }));
+    if (this.dialect.is('duckdb')) select.child('qualify')?.set('read', this.dialect.name);
     return this.mark(select, start);
   }
   private order(): e.Order {
@@ -435,6 +469,16 @@ class Reader {
           if (!nullsFirst) this.expect('LAST');
         }
         const ordered = new e.Ordered({ this: value, desc, asc, nullsFirst });
+        if (
+          this.dialect.is('duckdb') &&
+          value instanceof e.Column &&
+          !value.table &&
+          value.name.toUpperCase() === 'ALL' &&
+          !value.child('this')?.args.quoted
+        ) {
+          // ALL is a projection modifier, so scope and QUALIFY passes can skip it.
+          ordered.set('this', new e.Var({ this: value.name })).set('all', true);
+        }
         if (this.dialect.is('clickhouse') && this.take('WITH', 'FILL')) {
           const fill = new e.Var({ this: 'WITH FILL' });
           for (const key of ['FROM', 'TO', 'STEP', 'STALENESS'])
@@ -458,19 +502,35 @@ class Reader {
     if (implicit && this.aliasable()) return new e.Alias({ this: value, alias: this.id() });
     return value;
   }
+  private isSparkVariable(offset = 0): boolean {
+    const token = this.peek(offset);
+    return (
+      token?.kind === 'placeholder' &&
+      token.value.startsWith('$') &&
+      this.dialect.is('spark', 'spark2', 'hive', 'databricks')
+    );
+  }
+  private idOrVariable(allowString = false): e.Identifier | e.Placeholder {
+    if (!this.isSparkVariable()) return this.id(allowString);
+    const start = this.index;
+    const value = this.next().value;
+    const name = value.startsWith('${') ? '$' + value.slice(2, -1).replace(/\s/g, '') : value;
+    return this.mark(new e.Placeholder({ this: name, spark: true }), start);
+  }
   private tableAlias(): e.TableAlias {
-    const name = this.id(true);
+    const name = this.idOrVariable(true);
     return new e.TableAlias({ this: name, columns: this.is('(') ? this.ids() : undefined });
   }
   private tableName(): e.Table {
     const start = this.index;
-    const parts = [this.id(true)];
-    while (this.take('.')) parts.push(this.id(true));
+    const parts = [this.idOrVariable(true)];
+    while (this.take('.')) parts.push(this.idOrVariable(true));
     if (
       parts.length === 1 &&
       this.dialect.is('bigquery') &&
-      parts[0]!.quoted &&
-      parts[0]!.name.includes('.')
+      parts[0] instanceof e.Identifier &&
+      parts[0].quoted &&
+      parts[0].name.includes('.')
     ) {
       parts.splice(0, 1, ...parts[0]!.name.split('.').map((s) => e.toIdentifier(s, true)));
     }
@@ -636,7 +696,14 @@ class Reader {
       this.expect('JOIN');
       joins.push(this.mark(new e.Join({ this: this.source(), kind: kind.join(' ') }), start));
     }
-    if (joins.length) node.set('joins', joins);
+    if (joins.length) {
+      node.set('joins', joins);
+      if (
+        this.dialect.is('sqlite', 'duckdb') &&
+        joins.some((join) => join.args.using || join.text('kind').includes('NATURAL'))
+      )
+        node.set('keepUsingOrder', true);
+    }
   }
   private expr(min = 0, stopColon = false): e.Expression {
     return this.nested(() => {
@@ -703,7 +770,7 @@ class Reader {
             ? this.star()
             : this.peek()?.kind === 'number'
               ? this.atom()
-              : this.id();
+              : this.idOrVariable();
           if (this.is('(')) name = this.call(name.name);
           left = new e.Dot({ this: left, expression: name });
           continue;
@@ -745,8 +812,7 @@ class Reader {
         if (op === 'AT' && this.at('AT', 'TIME', 'ZONE')) op = 'AT TIME ZONE';
         if (op === 'SIMILAR') op = 'SIMILAR TO';
         if (op === ':' && (stopColon || !this.dialect.is('snowflake', 'databricks'))) break;
-        const json = op === '->' && this.dialect.is('postgres', 'mysql', 'sqlite', 'redshift');
-        const power = json ? 12 : precedence.get(op);
+        const power = precedence(op, this.dialect);
         if (!power || power < min) break;
         if (negated) this.next();
         const operatorToken = this.peek()!;
@@ -775,7 +841,8 @@ class Reader {
           if (op === '||' && this.dialect.is('mysql')) op = 'OR';
           if (['LIKE', 'ILIKE', 'RLIKE'].includes(op) && this.take('ANY')) op += ' ANY';
           let right = this.expr(power + 1, stopColon);
-          if (op === '->' && !json) left = new e.Lambda({ this: left, expression: right });
+          if (op === '->' && !isJsonArrow(this.dialect))
+            left = new e.Lambda({ this: left, expression: right });
           else {
             const types: Record<string, e.ExpressionClass> = {
               '=': e.EQ,
@@ -798,6 +865,8 @@ class Reader {
             const ctor = types[op] ?? e.Binary;
             if (op === ':' && right instanceof e.Column && !right.table) right = right.child('this')!.copy();
             left = new ctor({ this: left, expression: right, op });
+            if ((op === '/' || op === '//') && !this.dialect.is('generic'))
+              left.set('read', this.dialect.name);
             if (operatorToken.comments.length) {
               this.comments.add(operatorToken);
               left.set(
@@ -818,12 +887,70 @@ class Reader {
       return this.mark(left, start);
     });
   }
+  private sparkNumber(raw: string, negative = false): e.Expression {
+    const suffix = /BD$/i.test(raw) ? 'BD' : raw.slice(-1).toUpperCase();
+    const type = sparkNumericTypes[suffix]!;
+    const value = (raw.startsWith('.') ? '0' : '') + raw.slice(0, -suffix.length);
+    const preserve = () =>
+      new e.Literal({ this: raw, isString: false, read: this.dialect.name, numericSuffix: true });
+    const to = new e.DataType({ this: type });
+    const boundary = integerBoundaries[suffix];
+    if (boundary) {
+      const digits = value.replace(/^0+/, '');
+      if (
+        !/^\d+$/.test(value) ||
+        digits.length > boundary.length ||
+        (digits.length === boundary.length && digits >= boundary && !negative)
+      )
+        return preserve();
+    } else if (type === 'DECIMAL') {
+      // Derive the shape from the written digits. A double would round long coefficients.
+      const [mantissa, exponent = '0'] = value.split(/[eE]/);
+      const dot = mantissa!.indexOf('.');
+      const digits = mantissa!.replace('.', '').replace(/^0+/, '') || '0';
+      let precision = digits.length;
+      let scale = (dot < 0 ? 0 : mantissa!.length - dot - 1) - Number(exponent);
+      if (!Number.isSafeInteger(scale)) return preserve();
+      if (this.dialect.is('hive')) {
+        if (digits === '0') scale = 0;
+        while (scale > 0 && digits[precision - 1] === '0') {
+          precision--;
+          scale--;
+        }
+      }
+      if (scale < 0) {
+        if (this.dialect.is('spark2')) return preserve();
+        precision -= scale;
+        scale = 0;
+      }
+      precision = Math.max(precision, scale);
+      if (precision > 38) return preserve();
+      to.set('expressions', [e.Literal.number(precision), e.Literal.number(scale)]);
+    } else if (!Number.isFinite(type === 'FLOAT' ? Math.fround(Number(value)) : Number(value))) {
+      return preserve();
+    }
+    return new e.Cast({
+      this: type === 'DECIMAL' ? e.Literal.string(value) : e.Literal.number(negative ? '-' + value : value),
+      to,
+      permissive: !this.dialect.is('databricks'),
+    });
+  }
   private atom(): e.Expression {
     const t = this.peek() ?? this.fail('Expected expression');
     if (this.dialect.is('clickhouse') && this.is('AND', 'OR') && this.key(1) === '(')
       return this.call(this.next().value);
     if (this.take('NOT') || this.take('!')) return new e.Not({ this: this.expr(5) });
-    if (this.take('-')) return new e.Neg({ this: this.expr(12) });
+    if (this.take('-')) {
+      const token = this.peek();
+      // The positive magnitude of the smallest signed integer overflows its type.
+      if (
+        token?.kind === 'number' &&
+        this.dialect.is('spark', 'spark2', 'hive', 'databricks') &&
+        integerBoundaries[token.value.slice(-1).toUpperCase()] === token.value.slice(0, -1).replace(/^0+/, '')
+      )
+        return this.sparkNumber(this.next().value, true);
+      return new e.Neg({ this: this.expr(12) });
+    }
     if (this.take('+')) return this.expr(12);
     if (this.take('~')) return new e.Unary({ this: this.expr(12), op: '~' });
     if (this.take('*')) return this.star();
@@ -942,10 +1069,14 @@ class Reader {
         if (this.dialect.is('clickhouse') && this.take(',')) {
           const spec = this.next();
           if (spec.kind !== 'string') this.fail('Expected a type string', spec);
-          const reader = new Reader(spec.value, this.dialect);
+          if (this.depth >= this.maxDepth) this.fail('SQL nesting limit exceeded', spec);
+          const reader = new Reader(spec.value, {
+            dialect: this.dialect,
+            maxDepth: this.maxDepth - this.depth,
+          });
           const to = reader.dataType();
           if (reader.peek()) this.fail('Unexpected data type', spec);
-          return new e.Cast({ this: value, to });
+          return new e.Cast({ this: value, to, typeAsString: true });
         }
         this.expect('AS');
         const to = this.dataType();
@@ -990,9 +1121,12 @@ class Reader {
     }
     if (t.kind === 'number') {
       this.next();
+      if (this.dialect.is('spark', 'spark2', 'hive', 'databricks') && /[LSYFD]$/i.test(t.value))
+        return this.sparkNumber(t.value);
       return new e.Literal({ this: t.value.startsWith('.') ? '0' + t.value : t.value, isString: false });
     }
     if (t.kind === 'placeholder') {
+      if (this.isSparkVariable()) return this.idOrVariable();
       this.next();
       return new e.Placeholder({ this: t.value });
     }
@@ -1006,16 +1140,16 @@ class Reader {
       this.is('FROM', 'WHERE', 'THEN', 'ELSE', 'WHEN', 'AS', 'SELECT', 'AND', 'OR', 'BY', 'JOIN', 'UNION')
     )
       this.fail('Expected expression');
-    const parts = [this.id()];
-    while (this.is('.') && this.peek(1)?.kind === 'word') {
+    const parts: (e.Identifier | e.Placeholder)[] = [this.id()];
+    while (this.is('.') && (this.peek(1)?.kind === 'word' || this.isSparkVariable(1))) {
       this.next();
-      parts.push(this.id());
+      parts.push(this.idOrVariable());
     }
     if (this.is('(')) {
       const name = parts.pop()!;
       const call = this.call(name.name, !!parts.length);
       if (parts.length) call.set('prefix', parts);
-      if (name.quoted) call.set('quotedName', name);
+      if (name instanceof e.Identifier && name.quoted) call.set('quotedName', name);
       if (name.comments.length) call.comments.push(...name.comments);
       return call;
     }
@@ -1074,9 +1208,15 @@ class Reader {
         return new e.Func({ name, side, trim: first, from: value });
       }
       if (name === 'EXTRACT' && !qualified) {
-        const field = this.expr();
+        const parsed = this.expr();
+        const field = parsed instanceof e.Column && !parsed.table ? new e.Var({ this: parsed.name }) : parsed;
         if (!this.take(',')) this.expect('FROM');
-        return new e.Func({ name, expressions: [field, this.expr()], separator: ' FROM ' });
+        return new e.Func({
+          name,
+          expressions: [field, this.expr()],
+          separator: ' FROM ',
+          read: this.dialect.name,
+        });
       }
       const distinct = this.take('DISTINCT');
       const expressions: e.Expression[] = [];
@@ -1108,7 +1248,9 @@ class Reader {
       ) {
         return new e.Mod({ this: expressions[0], expression: expressions[1] });
       }
-      const canonical = this.functionName(name);
+      // SQLite accepts an implicit time value and any number of trailing date modifiers.
+      const nativeTime = name === 'STRFTIME' && this.dialect.is('sqlite') && expressions.length !== 2;
+      const canonical = nativeTime ? name : this.functionName(name);
       const fn = e.func(canonical);
       fn.set('expressions', expressions)
         .set('distinct', distinct)
@@ -1116,6 +1258,12 @@ class Reader {
         .set('limit', limit)
         .set('suffix', suffix);
       if (separator) fn.set('separator', separator);
+      if (
+        !qualified &&
+        (nativeTime ||
+          ['CONCAT', 'DATE_TRUNC', 'DATE_PART', 'COUNT_IF', 'COUNTIF', 'SAFE_DIVIDE'].includes(name))
+      )
+        fn.set('read', this.dialect.name);
       if (['CUBE', 'ROLLUP'].includes(name)) fn.set('spaced', true);
       if (this.dialect.is('clickhouse')) fn.set('original', raw);
       if (this.dialect.is('bigquery') && name === 'IFNULL') fn.set('isNull', true);
@@ -1228,6 +1376,8 @@ class Reader {
       if (this.dialect.is('clickhouse')) {
         const ch = new Map(
           Object.entries({
+            INT8: 'TINYINT',
+            INT16: 'SMALLINT',
             INT32: 'INT',
             INT64: 'BIGINT',
             DECIMAL: 'DECIMAL',

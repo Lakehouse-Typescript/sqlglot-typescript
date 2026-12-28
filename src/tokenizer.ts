@@ -35,6 +35,7 @@ export interface Token {
 }
 
 const isDigit = (c: string | undefined): boolean => c !== undefined && c >= '0' && c <= '9';
+const variableKey = /^[\p{Alphabetic}0-9_]+(?:\s*:\s*[\p{Alphabetic}0-9_]+)?(?:\.[\p{Alphabetic}0-9_]+)*$/u;
 const isScalar = (code: number): boolean => code <= 0x10ffff && (code < 0xd800 || code > 0xdfff);
 const OPS3 = ['-|-', '||/', '->>', '!~*', '!~~', '~~*', '<=>', '#>>'],
   OPS4 = ['!~~*'];
@@ -72,6 +73,7 @@ const OPS2 = [
 /** UTF-16 offsets are zero-based and end-exclusive. Lines and columns start at one. */
 export function tokenize(sql: string, options: ParseOptions | DialectInput = {}): Token[] {
   const dialect = reading(options);
+  const spark = dialect.is('spark', 'spark2', 'hive', 'databricks');
   const max = typeof options === 'object' && 'maxTokens' in options ? options.maxTokens : undefined;
   if (max !== undefined && (!Number.isSafeInteger(max) || max < 1))
     throw new RangeError('maxTokens must be a positive integer');
@@ -423,10 +425,11 @@ export function tokenize(sql: string, options: ParseOptions | DialectInput = {})
           exp = true;
         }
       }
-      if (dialect.is('spark', 'hive', 'mysql', 'databricks') && !exp) {
+      if (spark || (dialect.is('mysql') && !exp)) {
         const e = words(p);
         if (e > p) {
-          push('word', sql.slice(i, e), e);
+          const typed = spark && /^(?:[LSYDF]|BD)$/i.test(sql.slice(p, e));
+          push(typed ? 'number' : 'word', sql.slice(i, e), e);
           continue;
         }
       }
@@ -435,6 +438,14 @@ export function tokenize(sql: string, options: ParseOptions | DialectInput = {})
       continue;
     }
     if (ch === '$') {
+      if (spark && next === '{') {
+        const end = sql.indexOf('}', i + 2);
+        if (end < 0) throw tokenizerError('Unterminated variable', l, col);
+        if (!variableKey.test(sql.slice(i + 2, end).trim()))
+          throw new TokenError('Invalid variable name', sql, i, end + 1);
+        push('placeholder', sql.slice(i, end + 1), end + 1);
+        continue;
+      }
       if (next === '$') {
         const e = sql.indexOf('$$', i + 2);
         if (e < 0) throw tokenizerError('Unterminated dollar-quoted string', l, col);
@@ -449,6 +460,13 @@ export function tokenize(sql: string, options: ParseOptions | DialectInput = {})
         if (e < 0) throw tokenizerError('Unterminated dollar-quoted, expected $', l, col);
         push('dollar', sql.slice(p + 1, e), e + tag.length);
         continue;
+      }
+      if (spark) {
+        if (p === i + 1) throw tokenizerError('Expected a variable name', l, col);
+        if (sql[p] === ':' && /[\p{Alphabetic}0-9_]/u.test(sql[p + 1] ?? '')) {
+          p++;
+          while (/[\p{Alphabetic}0-9_]/u.test(sql[p] ?? '')) p++;
+        }
       }
       push('placeholder', sql.slice(i, p), p);
       continue;
