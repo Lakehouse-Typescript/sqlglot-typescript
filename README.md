@@ -2,7 +2,7 @@
 
 Translate SQL between dialects, edit syntax trees and trace output columns to their source tables. This independent TypeScript implementation of [SQLGlot](https://github.com/tobymao/sqlglot) ships as ES modules with zero runtime dependencies.
 
-Node.js 22.15+ · [Features](FEATURES.md) · [Query transformations and CLI](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notices](NOTICE)
+Node.js 22.15+ · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/sqlglot-typescript/blob/main/FEATURES.md) · [Query transformations and CLI](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notices](NOTICE)
 
 ## Quick start
 

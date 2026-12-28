@@ -6,7 +6,7 @@
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/sqlglot-typescript.git"
   },
-  "homepage": "https://github.com/Lakehouse-Typescript/sqlglot-typescript",
+  "homepage": "https://github.com/Lakehouse-Typescript/sqlglot-typescript#readme",
   "bugs": {
     "url": "https://github.com/Lakehouse-Typescript/sqlglot-typescript/issues"
   },
