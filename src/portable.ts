@@ -1,5 +1,11 @@
 import * as e from './expressions.js';
-import { decimalRemainder, duckScalar, duckDateDiff, duckSplitPart } from './duckdb-sqlite.js';
+import {
+  decimalRemainder,
+  duckBooleanCast,
+  duckScalar,
+  duckDateDiff,
+  duckSplitPart,
+} from './duckdb-sqlite.js';
 import type { Dialect } from './dialects.js';
 
 type Report = (message: string) => void;
@@ -306,8 +312,16 @@ export function sqliteFunction(n: e.Func, args: string[], report: Report): strin
   if (name === 'SAFE_DIVIDE' && source === 'bigquery' && args.length === 2)
     return '(CAST(' + x + ' AS REAL) / NULLIF(' + y + ', 0))';
   if ((name === 'COUNTIF' || name === 'COUNT_IF') && args.length === 1) {
+    if (source === 'duckdb') {
+      let arg = n.expressions[0]!;
+      while (arg instanceof e.Paren) arg = arg.child('this')!;
+      const predicate =
+        arg instanceof e.Literal && arg.isString
+          ? duckBooleanCast(e.cast(arg.copy(), 'BOOLEAN'), x!, report)
+          : x;
+      return 'SUM(' + (n.args.distinct ? 'DISTINCT ' : '') + 'CAST((' + predicate + ') AS INTEGER))';
+    }
     if (n.args.distinct) report('DISTINCT in a conditional count requires an explicit expression');
-    if (source === 'duckdb') return 'SUM(CAST((' + x + ') AS INTEGER))';
     if (source === 'snowflake') return 'NULLIF(COUNT(CASE WHEN ' + x + ' THEN 1 END), 0)';
     return 'COUNT(CASE WHEN ' + x + ' THEN 1 END)';
   }

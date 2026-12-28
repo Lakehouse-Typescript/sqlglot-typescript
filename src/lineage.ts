@@ -160,11 +160,58 @@ function tracer(options: AnalysisOptions) {
     const item = projection.expression;
     const node = new LineageNode(id, item, scope.expression);
     nodes.set(cacheKey, node);
+    const { children, add, follow, followValue } = dependencies(scope, windows);
+    if (projection.sources) {
+      const field = item instanceof e.Alias ? item.name : item.outputName;
+      for (const source of projection.sources) add(source, field, projection.position);
+    } else if (item.isStar) {
+      const star = item instanceof e.Star ? item : item.child('this')!;
+      const replacement = star.list('replace').find((v) => key(v.alias) === key(name));
+      if (replacement) {
+        followValue(replacement);
+      } else if (name === '*') {
+        const bindings =
+          item instanceof e.Column ? scope.resolve(item, validate) : [...scope.sources.values()];
+        for (const binding of bindings) for (const col of binding.columns ?? ['*']) add(binding, col);
+      } else follow(e.column(name, item instanceof e.Column ? item.table : undefined));
+    } else {
+      for (const value of projection.values ?? [item]) followValue(value);
+    }
+    node.downstream.push(...children.values());
+    return node;
+  }
+  const expanded = new Map<Binding, Map<number | string, LineageNode>>();
+  function dependencies(scope: Scope, windows: Map<string, e.Expression | null>) {
     const children = new Map<string, LineageNode>();
     const add = (binding: Binding, field: string, position?: number) => {
       const ref = binding.alias + '.' + field;
       if (children.has(ref)) return;
-      if (binding.scope && field === '*') {
+      if (binding.unnest) {
+        const index = position ?? binding.columnIndex?.get(key(field)) ?? -1;
+        let fields = expanded.get(binding);
+        if (!fields) expanded.set(binding, (fields = new Map()));
+        const slot = index < 0 ? field : index;
+        const cached = fields.get(slot);
+        if (cached) {
+          children.set(ref, cached);
+          return;
+        }
+        const { call, inputs, slots } = binding.unnest;
+        const width = (binding.columns?.length ?? 0) - Number(!!binding.relation.args.ordinality);
+        // When a collection expands into several fields, keep all possible inputs
+        // for each position. The final ordinality depends on all collection lengths.
+        const extra = width - slots.length;
+        const values =
+          index >= 0 && index < width && extra >= 0
+            ? slots.slice(Math.max(0, index - extra), index + 1)
+            : call.expressions;
+        const node = new LineageNode(ref, values.length === 1 ? values[0]! : call, binding.relation);
+        fields.set(slot, node);
+        const nested = dependencies(inputs, new Map());
+        for (const value of values) nested.followValue(value);
+        node.downstream.push(...nested.children.values());
+        children.set(ref, node);
+      } else if (binding.scope && field === '*') {
         for (const [i, output] of outputs(binding.scope).names.entries()) {
           const label = binding.columns?.[i] ?? output;
           const name = binding.alias + '.' + label;
@@ -212,24 +259,7 @@ function tracer(options: AnalysisOptions) {
         }
       }
     };
-    if (projection.sources) {
-      const field = item instanceof e.Alias ? item.name : item.outputName;
-      for (const source of projection.sources) add(source, field, projection.position);
-    } else if (item.isStar) {
-      const star = item instanceof e.Star ? item : item.child('this')!;
-      const replacement = star.list('replace').find((v) => key(v.alias) === key(name));
-      if (replacement) {
-        followValue(replacement);
-      } else if (name === '*') {
-        const bindings =
-          item instanceof e.Column ? scope.resolve(item, validate) : [...scope.sources.values()];
-        for (const binding of bindings) for (const col of binding.columns ?? ['*']) add(binding, col);
-      } else follow(e.column(name, item instanceof e.Column ? item.table : undefined));
-    } else {
-      for (const value of projection.values ?? [item]) followValue(value);
-    }
-    node.downstream.push(...children.values());
-    return node;
+    return { children, add, follow, followValue };
   }
   return { visit, outputs };
 }

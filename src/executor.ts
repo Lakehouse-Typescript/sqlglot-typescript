@@ -1,9 +1,10 @@
-import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from 'node:sqlite';
+import { DatabaseSync, type SQLInputValue, type SQLOutputValue, type StatementSync } from 'node:sqlite';
 import type { ParseOptions } from './dialects.js';
 import { Query, type Sql } from './expressions.js';
 import { UnsupportedError } from './errors.js';
 import { expressionOf } from './scope.js';
 import { MappingSchema, type Schema } from './schema.js';
+import { tokenize } from './tokenizer.js';
 
 export type Row = Readonly<Record<string, SQLInputValue | boolean>>;
 export interface ExecuteOptions extends ParseOptions {
@@ -23,8 +24,36 @@ function affinity(type: string): string {
   return 'BLOB';
 }
 
-/** Run a single query against fresh, in-memory SQLite tables. */
-export function execute(sql: Sql, options: ExecuteOptions = {}): Record<string, SQLOutputValue>[] {
+type Bindings = [Record<string, SQLInputValue>, ...SQLInputValue[]];
+let numberedAreNamed: boolean | undefined;
+
+function bindings(db: DatabaseSync, sql: string, values: readonly SQLInputValue[]): Bindings {
+  if (!values.length || !/\?\d/.test(sql)) return [{}, ...values];
+  // Older node:sqlite releases skip ?N slots when binding anonymous arguments.
+  // Probe the driver once. Keep SQLite's numbering even after a QUALIFY rewrite.
+  numberedAreNamed ??= db.prepare('SELECT ?1 AS first, ? AS second').get({ '?1': 1 }, 2)?.first === 1;
+  if (!numberedAreNamed) return [{}, ...values];
+  const slots = new Map<number, string>();
+  for (const token of tokenize(sql, 'sqlite')) {
+    if (token.kind !== 'placeholder' || !/^\?\d+$/.test(token.value)) continue;
+    const index = Number(token.value.slice(1)) - 1;
+    if (!slots.has(index)) slots.set(index, token.value);
+  }
+  const named: Record<string, SQLInputValue> = {};
+  const rest: SQLInputValue[] = [];
+  for (const [index, value] of values.entries()) {
+    const slot = slots.get(index);
+    if (slot) named[slot] = value;
+    else rest.push(value);
+  }
+  return [named, ...rest];
+}
+
+function run<T>(
+  sql: Sql,
+  options: ExecuteOptions,
+  read: (statement: StatementSync, db: DatabaseSync, parameters: Bindings) => T,
+): T {
   const query = expressionOf(sql, options);
   if (!(query instanceof Query)) throw new UnsupportedError('Execution expects one query');
   const schema = options.schema instanceof MappingSchema ? options.schema : new MappingSchema(options.schema);
@@ -65,8 +94,59 @@ export function execute(sql: Sql, options: ExecuteOptions = {}): Record<string, 
       }),
     );
     if (options.readBigInts) statement.setReadBigInts(true);
-    return statement.all(...(options.parameters ?? [])).map((row) => ({ ...row }));
+    return read(statement, db, bindings(db, statement.sourceSQL, options.parameters ?? []));
   } finally {
     db.close();
   }
+}
+
+function duplicate(name?: string): never {
+  if (name === undefined) throw new UnsupportedError('Duplicate result column. Use unique aliases.');
+  throw new UnsupportedError(
+    'Duplicate result column ' + JSON.stringify(name) + '. Use unique aliases or executeRows().',
+  );
+}
+
+/** Return one object per row, with a distinct key for each output column. */
+export function execute(sql: Sql, options: ExecuteOptions = {}): Record<string, SQLOutputValue>[] {
+  return run(sql, options, (statement, db, parameters) => {
+    const metadata = statement.columns?.();
+    if (metadata) {
+      const names = new Set<string>();
+      for (const { name } of metadata) {
+        if (names.has(name)) duplicate(name);
+        names.add(name);
+      }
+    }
+    const rows = statement.all(...parameters);
+    if (rows.length && !metadata) {
+      // Node 22.15 only exposes object rows. SQLite gives every column of a
+      // derived table a unique name, so its width reveals any overwritten key.
+      db.prepare('CREATE TEMP TABLE __shape AS SELECT * FROM (' + statement.sourceSQL + ') LIMIT 0').run(
+        ...parameters,
+      );
+      if (db.prepare('PRAGMA temp.table_info(__shape)').all().length !== Object.keys(rows[0]!).length)
+        duplicate();
+    }
+    return rows.map((row) => ({ ...row }));
+  });
+}
+
+/** Preserve projected column order and repeated names, including on an empty result. */
+export function executeRows(
+  sql: Sql,
+  options: ExecuteOptions = {},
+): {
+  columns: string[];
+  rows: SQLOutputValue[][];
+} {
+  return run(sql, options, (statement, _db, parameters) => {
+    if (typeof statement.setReturnArrays !== 'function' || typeof statement.columns !== 'function')
+      throw new UnsupportedError('executeRows requires SQLite array results. Use Node.js 22.16+ or 24+.');
+    const columns = statement.columns().map((column) => column.name);
+    statement.setReturnArrays(true);
+    // Node's StatementSync.all type only describes the default object mode.
+    const rows = statement.all(...parameters) as unknown as SQLOutputValue[][];
+    return { columns, rows };
+  });
 }

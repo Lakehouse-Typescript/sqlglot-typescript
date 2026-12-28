@@ -1,12 +1,47 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execute } from '../dist/executor.js';
-import { Expression, parseOne, qualify, transpile } from '../dist/index.js';
+import { Expression, parseOne, qualify, transpile, UnsupportedError } from '../dist/index.js';
 
 const tables = {
   t: [1, 2, 3].map((x) => ({ x, y: 4 - x, _w: 0, _c: 0, _col_0: 0 })),
 };
 const options = { read: 'duckdb', tables };
+
+test('QUALIFY keeps bound windows distinct and preserves the original argument order', () => {
+  const window = 'ROW_NUMBER() OVER (ORDER BY ABS(x - ?), x)';
+  const inputs = { ...options, tables: { t: [1, 2, 3, 4, 5].map((x) => ({ x })) } };
+  for (const [sql, parameters, expected] of [
+    [`SELECT x FROM t WHERE x > ? QUALIFY ${window} = 1`, [1, 4], [{ x: 4 }]],
+    [`SELECT x FROM t QUALIFY x > ? AND ${window} = 1`, [1, 4], [{ x: 4 }]],
+    [`SELECT x, ${window} AS rn FROM t QUALIFY ${window} = 1`, [1, 4], [{ x: 4, rn: 4 }]],
+    [
+      `WITH q AS (SELECT x FROM t WHERE x > ?) SELECT x, ? AS label FROM q
+        WHERE x < ? QUALIFY ${window} = ? ORDER BY x LIMIT ?`,
+      [1, 'chosen', 5, 3, 1, 2],
+      [{ x: 3, label: 'chosen' }],
+    ],
+  ]) {
+    const tree = parseOne(sql, inputs);
+    const original = tree.sql('duckdb');
+    const translated = tree.sql({ dialect: 'sqlite', unsupportedLevel: 'raise' });
+    for (const query of [sql, tree, Expression.load(tree.dump()), parseOne(translated, 'sqlite')]) {
+      assert.deepEqual(execute(query, { ...inputs, parameters }), expected, sql);
+    }
+    assert.equal(tree.sql('duckdb'), original);
+  }
+});
+
+test('QUALIFY resets argument positions per statement and diagnoses unsafe anonymous bindings', () => {
+  const sql = 'SELECT x FROM t WHERE x > ? QUALIFY ROW_NUMBER() OVER (ORDER BY x + ?) = 1';
+  const [first, second] = transpile(sql + '; ' + sql, { read: 'duckdb', write: 'sqlite' });
+  assert.match(first, /x \+ \?2.*WHERE x > \?1/);
+  assert.equal(first, second);
+  assert.throws(
+    () => transpile(sql, { read: 'duckdb', write: 'postgres', unsupportedLevel: 'raise' }),
+    UnsupportedError,
+  );
+});
 
 test('QUALIFY helper names stay distinct from input columns used in filters and ordering', () => {
   const first = 'ROW_NUMBER() OVER (ORDER BY x) = 1';

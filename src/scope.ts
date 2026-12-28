@@ -2,7 +2,7 @@ import * as e from './expressions.js';
 import { type ParseOptions } from './dialects.js';
 import { OptimizeError } from './errors.js';
 import { inputColumn } from './lambda.js';
-import { projections, outputName, indexColumns } from './projections.js';
+import { projections, outputName, indexColumns, physicalColumn } from './projections.js';
 import { parseOne } from './parser.js';
 import { MappingSchema, tableName, type Schema } from './schema.js';
 import { queryTargets } from './write-lineage.js';
@@ -20,6 +20,7 @@ export interface Binding {
   declaredColumns?: e.Expression[];
   explicitColumns?: boolean;
   scope?: Scope;
+  unnest?: { inputs: Scope; call: e.Func; slots: e.Expression[] };
   physical?: string;
   physicalColumns?: string[];
 }
@@ -54,6 +55,31 @@ function withAliases(declared: string[] | undefined, names: string[]): string[] 
 export function localNodes(node: e.Expression): IterableIterator<e.Expression> {
   return node.walk(false, (v) => v !== node && (v instanceof e.Query || v instanceof e.With));
 }
+
+// An UNNEST argument sees the relations to its left, including earlier UNNEST outputs.
+function inputScope(scope: Scope, node: e.Expression): Scope {
+  const table = node.findAncestor(e.Table);
+  if (table)
+    for (const source of scope.sources.values())
+      if (source.relation === table && source.unnest) return source.unnest.inputs;
+  return scope;
+}
+
+// A map supplies a key and a value. Ordinary arrays supply one output each.
+function unnestSlots(inputs: Scope, call: e.Func, schema: MappingSchema): e.Expression[] {
+  return call.expressions.flatMap((arg) => {
+    if (arg instanceof e.Column) {
+      const sources = inputs.resolve(arg, false);
+      const source = sources.length === 1 ? sources[0] : undefined;
+      if (source?.physical) {
+        const type = schema.getColumnType(source.physical, physicalColumn(source, arg.name));
+        if (/^MAP\s*[<(]/i.test(type)) return [arg, arg];
+      }
+    }
+    return [arg];
+  });
+}
+
 export class Scope {
   readonly sources = new Map<string, Binding>();
   readonly using = new Set<string>();
@@ -75,6 +101,8 @@ export class Scope {
     return projections(this).map(outputName);
   }
   resolve(column: e.Column, validate = true): Binding[] {
+    const visible = inputScope(this, column);
+    if (visible !== this) return visible.resolve(column, validate);
     const input = inputColumn(this, column);
     if (!input) return [];
     column = input;
@@ -153,6 +181,19 @@ export function buildScope(input: e.Sql, options: AnalysisOptions = {}): ScopeTr
         if (rel instanceof e.Values || (rel instanceof e.Subquery && rel.this instanceof e.Query)) {
           source.scope = build(queryOf(rel), ctes, rel.args.lateral ? scope : undefined);
           scope.children.push(source.scope);
+        } else if (
+          rel instanceof e.Table &&
+          !rel.db &&
+          rel.this instanceof e.Func &&
+          rel.this.sqlName === 'UNNEST'
+        ) {
+          const inputs = new Scope(query, parent);
+          for (const [name, binding] of scope.sources) inputs.sources.set(name, binding);
+          for (const [name, bindings] of scope.merged) inputs.merged.set(name, bindings);
+          const width = (declared?.length ?? 0) - Number(!!rel.args.ordinality);
+          const args = rel.this.expressions;
+          const slots = width > args.length && args.length > 1 ? unnestSlots(inputs, rel.this, schema) : args;
+          source.unnest = { inputs, call: rel.this, slots };
         } else if (rel instanceof e.Table && rel.this instanceof e.Identifier) {
           const path = tableName(rel);
           const cte = !rel.db ? ctes.get(key(path)) : undefined;
@@ -237,7 +278,9 @@ export function buildScope(input: e.Sql, options: AnalysisOptions = {}): ScopeTr
           sub.parent instanceof e.Join
         )
           continue;
-        const child = build(queryOf(sub), ctes, scope);
+        const visible = inputScope(scope, sub);
+        const child = build(queryOf(sub), ctes, visible);
+        visible.subqueries.set(sub, child);
         scope.subqueries.set(sub, child);
         scope.children.push(child);
       }

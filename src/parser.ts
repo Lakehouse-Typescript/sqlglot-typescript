@@ -72,6 +72,7 @@ class Reader {
   private readonly maxDepth: number;
   private index = 0;
   private depth = 0;
+  private readonly positional: e.Placeholder[] = [];
   private readonly comments = new Set<Token>();
   constructor(
     private readonly sql: string,
@@ -190,8 +191,18 @@ class Reader {
     while (this.peek()) {
       if (this.take(';')) continue;
       const start = this.index;
+      this.positional.length = 0;
       const node = this.statement();
       if (this.peek() && !this.is(';')) this.fail('Unexpected token ' + this.peek()!.value);
+      // QUALIFY can move a window ahead of WHERE. Keep the original slots even
+      // after serialization, when source offsets and token order are gone.
+      if (this.positional.length > 1 && node.find(e.Qualify)) {
+        let slot = 0;
+        for (const parameter of this.positional) {
+          if (parameter.name === '?') parameter.set('slot', ++slot);
+          else slot = Math.max(slot, Number(parameter.name.slice(1)));
+        }
+      }
       for (let i = start; i < this.index; i++) {
         const t = this.tokens[i]!;
         if (!this.comments.has(t)) node.comments.push(...t.comments);
@@ -266,6 +277,7 @@ class Reader {
           ? this.setExpression(true)
           : this.setBody();
       left = new ctor({ this: left, expression: right, distinct: !all, byName });
+      if (all && op !== 'UNION' && this.dialect.is('duckdb')) left.set('read', this.dialect.name);
     }
     return left;
   }
@@ -880,13 +892,7 @@ class Reader {
               (['LIKE', '%', '+', '-'].includes(op) && this.dialect.is('duckdb'))
             )
               left.set('read', this.dialect.name);
-            if (operatorToken.comments.length) {
-              this.comments.add(operatorToken);
-              left.set(
-                'operatorComments',
-                operatorToken.comments.map((c) => new e.Var({ this: c })),
-              );
-            }
+            this.operatorComments(left, operatorToken);
             if (this.take('ESCAPE')) left.set('escape', this.expr(power + 1));
             if (isNot && !distinct) {
               if (this.dialect.is('postgres') && right instanceof e.Null) left.set('isNot', true);
@@ -1141,7 +1147,9 @@ class Reader {
     if (t.kind === 'placeholder') {
       if (this.isSparkVariable()) return this.idOrVariable();
       this.next();
-      return new e.Placeholder({ this: t.value });
+      const parameter = new e.Placeholder({ this: t.value });
+      if (t.value.startsWith('?')) this.positional.push(parameter);
+      return parameter;
     }
     if (t.kind !== 'word' && t.kind !== 'op') {
       this.next();
@@ -1204,6 +1212,24 @@ class Reader {
       );
     return star;
   }
+  private operatorComments(node: e.Expression, token: Token) {
+    if (!token.comments.length) return;
+    this.comments.add(token);
+    node.set(
+      'operatorComments',
+      token.comments.map((c) => new e.Var({ this: c })),
+    );
+  }
+  private argument(): e.Expression {
+    // A named argument binds a label to the entire value, including JSON arrows.
+    if (this.peek()?.kind !== 'word' || ![':=', '=>'].includes(this.key(1))) return this.aliased(false);
+    const start = this.index;
+    const label = this.id();
+    const op = this.next();
+    const arg = new e.Binary({ this: label, expression: this.expr(), op: op.value });
+    this.operatorComments(arg, op);
+    return this.mark(arg, start);
+  }
   private call(raw: string, qualified = false): e.Expression {
     const name = raw.toUpperCase();
     return this.parens(() => {
@@ -1237,7 +1263,7 @@ class Reader {
       if (this.queryArgument()) expressions.push(this.statement());
       else if (!this.is(')')) {
         do {
-          let arg = this.aliased(false);
+          let arg = this.argument();
           if (name === 'JSON_OBJECT' && this.take(':'))
             arg = new e.Binary({ this: arg, op: ':', expression: this.expr() });
           expressions.push(arg);

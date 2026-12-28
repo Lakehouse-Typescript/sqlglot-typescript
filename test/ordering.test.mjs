@@ -39,8 +39,10 @@ test('positional NULL ordering tests the selected expression while keeping the s
       const before = tree.sql(read);
       const sql = Expression.load(tree.dump()).sql({ write, unsupportedLevel });
       assert.doesNotMatch(sql, /CASE WHEN \(?[12]\)? IS NULL/);
+      const ordered =
+        projection === 'price, t.*' ? `WITH q(amount, id, price) AS (${sql}) SELECT * FROM q` : sql;
       assert.deepEqual(
-        execute(sql, { read: 'sqlite', tables }).map((r) => r.id),
+        execute(ordered, { read: 'sqlite', tables }).map((r) => r.id),
         ids,
         sql,
       );

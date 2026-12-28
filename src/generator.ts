@@ -7,6 +7,7 @@ import { qualify } from './optimizer.js';
 import { eliminateQualify } from './qualify-filter.js';
 import { eliminateDistinctOn } from './distinct-on.js';
 import { alignByName } from './by-name.js';
+import { isMultiset, lowerMultisets } from './multiset.js';
 import { duckBooleanCast, duckIntegerCast, duckLike } from './duckdb-sqlite.js';
 import { division, groupAll, sqliteFunction, duckArithmetic } from './portable.js';
 import { formatTime, typeName } from './transforms.js';
@@ -25,26 +26,49 @@ export function generate(expression: e.Expression, options: GenerateOptions | Di
     (expression instanceof e.Query || expression instanceof e.Create || expression instanceof e.Insert)
   ) {
     const selects = expression.findAll(e.Select);
-    const expandStars = selects.some(
-      (select) =>
-        select.expressions.some((item) => item.isStar) &&
-        ((schema && !generator.dialect.supportsQualify && select.args.qualify) ||
-          // Derived tables and CTEs can supply the column names for an ordinal without a schema.
-          (generator.dialect.is('mysql', 'tsql', 'fabric') &&
-            select
-              .child('order')
-              ?.expressions.some(
-                (term) => term.args.nullsFirst === !!term.args.desc && orderPosition(term) !== undefined,
-              )) ||
-          (generator.dialect.is('sqlite') && select.args.distinctOn) ||
-          (schema &&
-            generator.dialect.is('sqlite') &&
-            (select.child('group')?.expressions[0] instanceof e.Var ||
-              select.child('order')?.expressions[0]?.args.all ||
-              select.expressions.some(
-                (p) => p.isStar && Object.keys((p instanceof e.Star ? p : p.child('this')!).args).length,
-              )))),
-    );
+    if (generator.dialect.is('sqlite') && selects.some((s) => s.args.qualify)) {
+      // Number the entire statement before moving windows or comparing their SQL.
+      // Identical text can contain different anonymous parameters.
+      if (expression.findAll(e.Placeholder).some((p) => p.args.slot)) {
+        expression = expression.transform((node) => {
+          if (node instanceof e.Placeholder && node.name === '?' && node.args.slot)
+            node.set('this', '?' + node.args.slot);
+          return node;
+        });
+      }
+    }
+    const orderedSet =
+      generator.dialect.is('sqlite') &&
+      expression
+        .findAll(e.Query)
+        .some(
+          (query) =>
+            (query instanceof e.Union || query instanceof e.Intersect || query instanceof e.Except) &&
+            query.child('order')?.expressions[0]?.args.all &&
+            query.selects.some((item) => item.isStar),
+        );
+    const expandStars =
+      orderedSet ||
+      selects.some(
+        (select) =>
+          select.expressions.some((item) => item.isStar) &&
+          ((schema && !generator.dialect.supportsQualify && select.args.qualify) ||
+            // Derived tables and CTEs can supply the column names for an ordinal without a schema.
+            (generator.dialect.is('mysql', 'tsql', 'fabric') &&
+              select
+                .child('order')
+                ?.expressions.some(
+                  (term) => term.args.nullsFirst === !!term.args.desc && orderPosition(term) !== undefined,
+                )) ||
+            (generator.dialect.is('sqlite') && select.args.distinctOn) ||
+            (schema &&
+              generator.dialect.is('sqlite') &&
+              (select.child('group')?.expressions[0] instanceof e.Var ||
+                select.child('order')?.expressions[0]?.args.all ||
+                select.expressions.some(
+                  (p) => p.isStar && Object.keys((p instanceof e.Star ? p : p.child('this')!).args).length,
+                )))),
+      );
     const resolveAliases =
       !generator.dialect.supportsQualify &&
       selects.some((select) => {
@@ -127,10 +151,14 @@ export class Generator {
       !node.parent &&
       this.dialect.is('sqlite') &&
       (node instanceof e.Query ||
-        ((node instanceof e.Insert || node instanceof e.Create) && node.expression instanceof e.Query)) &&
-      node.findAll(e.Union).some((union) => union.args.byName)
-    )
-      node = alignByName(node, this.options.schema, (reason) => this.unsupported(reason));
+        ((node instanceof e.Insert || node instanceof e.Create) && node.expression instanceof e.Query))
+    ) {
+      const report = (reason: string) => this.unsupported(reason);
+      const queries = node.findAll(e.Query);
+      if (queries.some((query) => query instanceof e.Union && query.args.byName))
+        node = alignByName(node, this.options.schema, report);
+      if (queries.some(isMultiset)) node = lowerMultisets(node, this.options.schema, report);
+    }
     let sql = this.render(node);
     if (node.args.apply && !(node instanceof e.Star))
       sql += ' APPLY(' + this.generate(node.child('apply')!) + ')';

@@ -18,6 +18,8 @@ export function eliminateQualify(source: e.Select, warn: (reason: string) => voi
   inner.set('qualify', undefined);
   const outputs = new Map<string, e.Identifier>();
   const aliases = new Map<string, e.Identifier>();
+  const anonymous = (node: e.Expression) => node.findAll(e.Placeholder).filter((p) => p.name === '?');
+  let checkBindings = anonymous(source).length > 1;
   const unique = (base: string) => {
     let name = base;
     for (let i = 1; used.has(name.toLowerCase()); i++) name = base + '_' + i;
@@ -52,6 +54,10 @@ export function eliminateQualify(source: e.Select, warn: (reason: string) => voi
       if (output) return new e.Column({ this: output.copy() });
     }
     if (projectsStar && node instanceof e.Column) return new e.Column({ this: node.child('this')!.copy() });
+    if (checkBindings && anonymous(node).length) {
+      warn('Use explicit parameter positions to preserve bindings when moving windows out of QUALIFY');
+      checkBindings = false;
+    }
     const signature = node.sql();
     let name = aliases.get(signature);
     if (!name) {

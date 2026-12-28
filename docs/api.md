@@ -65,6 +65,11 @@ A schema accepts column-type mappings, column-name arrays or nested catalog and 
 
 `lineage(name, sql)` returns a graph with `downstream` dependencies and a deduplicated list of physical `leaves`. A zero-based number selects a projection by position. Pass `null` for a map of output names. Supply `sources` to trace a named SQL model through its definition. Lineage tracks values used by the projection. Use `findTables` for statement-wide table dependencies including write targets.
 
+Named arguments keep their labels as identifiers. For example, in
+`SELECT struct_pack(customer := name) AS details FROM orders`, qualification
+produces `customer := orders.name` and lineage traces `details` to `orders.name`.
+The same rule applies to calls that use `=>`.
+
 In a higher-order function, lambda parameters belong to the function body.
 Lineage follows the input array and any table columns captured by the lambda.
 
@@ -73,6 +78,22 @@ const adjusted = 'SELECT transform(prices, x -> x * rate) AS totals FROM orders'
 console.log(lineage('totals', adjusted, { read: 'spark' }).leaves);
 // [ 'orders.prices', 'orders.rate' ]
 ```
+
+For [Trino `UNNEST`](https://trino.io/docs/current/sql/select.html#unnest), give each output a column alias.
+Each array supplies its own values. The ordinality column follows every input
+collection because the longest one determines the number of positions.
+
+```ts
+const items = `SELECT u.* FROM orders o
+  CROSS JOIN UNNEST(o.products, o.quantities) WITH ORDINALITY AS u(sku, qty, pos)`;
+const fields = lineage(null, items, { read: 'trino' });
+console.log(fields.get('qty')?.leaves); // ['orders.quantities']
+console.log(fields.get('pos')?.leaves); // ['orders.products', 'orders.quantities']
+```
+
+An array of rows or a map can supply multiple fields. For mixed inputs, a
+schema with a `MAP(key, value)` type identifies both map slots. When several
+fields could come from different inputs, lineage lists the possible sources.
 
 Named windows contribute the same inputs as inline windows. A running total
 depends on the amount, the column that groups rows and the column that orders them.
@@ -171,7 +192,29 @@ const rows = execute('SELECT id FROM events WHERE id >= ? ORDER BY id', {
 // [{ id: 2 }]
 ```
 
+Use unique aliases for object rows. For example, `SELECT o.id AS order_id, r.id AS receipt_id` keeps both keys in a left join. `execute` raises `UnsupportedError` when two values would share an object key. Node.js 22.15 checks the first result row and returns `[]` for empty results. Runtimes with SQLite column metadata check the projection before execution.
+
+For reports with repeated column names, `executeRows` keeps each value in projection order. Use a Node.js runtime with SQLite array results, such as Node.js 22.16+ or 24+.
+
+```ts
+import { executeRows } from 'sqlglot-typescript/executor';
+
+const result = executeRows('SELECT o.id, r.id FROM orders o LEFT JOIN receipts r ON r.id = o.id ORDER BY o.id', {
+  tables: { orders: [{ id: 1 }, { id: 2 }], receipts: [{ id: 2 }] },
+});
+// { columns: ['id', 'id'], rows: [[1, null], [2, 2]] }
+```
+
 SQLite translations of DuckDB `UNION BY NAME` align the columns in their first-seen order and fill missing fields with `NULL`. Give computed expressions unique aliases and supply a schema for table wildcards. The executor can also infer those column names from input rows.
+
+Use `EXCEPT ALL` to find missing copies of a row and `INTERSECT ALL` to count shared copies.
+For example, three matching rows on the left and two on the right yield one difference and
+two matches. SQLite 3.35+ translations materialize each input, number equal rows and compare
+those numbers along with the original values. Columns match by position, including `NULL`s.
+Give computed outputs on the left an alias and supply a schema for table wildcards.
+DuckDB input with known integer and text columns uses text for comparison. Supply types in
+the schema for table columns. For other mixed types, cast both sides to the same type and
+use matching collations.
 
 For inline data, a `VALUES` alias list assigns names by position. SQLite translations preserve those names and the order of bound values.
 

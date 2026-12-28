@@ -124,7 +124,12 @@ test('a later join can introduce a separate column with the same name as a merge
   assert.deepEqual(lineage(3, sql, options).leaves, ['v.a']);
   assert.throws(() => qualify('SELECT a FROM t NATURAL JOIN u CROSS JOIN v', options), /Ambiguous/);
   const tables = { t: [{ a: 1, b: 2 }], u: [{ a: 1, c: 3 }], v: [{ a: 4, d: 5 }] };
-  assert.deepEqual(execute(qualify(sql, options), { tables }), execute(sql, { tables }));
+  for (const query of [sql, qualify(sql, options).sql()]) {
+    assert.throws(() => execute(query, { tables }), /Duplicate result column/);
+    assert.deepEqual(execute(`WITH q(first_a, b, c, last_a, d) AS (${query}) SELECT * FROM q`, { tables }), [
+      { first_a: 1, b: 2, c: 3, last_a: 4, d: 5 },
+    ]);
+  }
 });
 
 test('wildcard type inference reconciles set branches by position or name', () => {

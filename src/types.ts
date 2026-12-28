@@ -78,54 +78,60 @@ export function annotateTypes(input: e.Sql, options: AnalysisOptions = {}): e.Ex
     expr instanceof e.Query ||
     ((expr instanceof e.Insert || expr instanceof e.Create) && expr.expression instanceof e.Query)
   ) {
-    const { statement, scopes, schema, root } = buildScope(expr, { ...options, validate: false });
-    const types = new Map<Scope, OutputType[]>();
-    const nullColumns = new WeakSet<e.Expression>();
-    const outputType = (node: e.Expression | undefined): OutputType => {
-      while (node instanceof e.Alias || node instanceof e.Paren) node = node.child('this');
-      return node instanceof e.Null || (node && nullColumns.has(node)) ? null : node?.type;
-    };
-    for (const scope of scopes) {
-      const annotate = (expr: e.Expression) => {
-        for (const node of [...localNodes(expr)].reverse()) {
-          if (node instanceof e.Query) continue;
-          const type = node instanceof e.Column ? fieldType(scope, node, schema, types) : infer(node);
-          if (type === null) nullColumns.add(node);
-          node.type = type ?? undefined;
-        }
-      };
-      annotate(scope.expression);
-      if (scope === root) continue;
-      if (scope.branches.length) {
-        const [left, right] = scope.branches;
-        const byName = scope.expression.args.byName;
-        const names = byName ? indexColumns(left!.outputNames, unionKey) : undefined;
-        const other = byName ? indexColumns(right!.outputNames, unionKey) : undefined;
-        types.set(
-          scope,
-          scope.outputNames.map((name, index) => {
-            const a = names ? (names.get(unionKey(name)) ?? -1) : index;
-            const b = other ? (other.get(unionKey(name)) ?? -1) : index;
-            const x = types.get(left!)?.[a],
-              y = types.get(right!)?.[b];
-            return a < 0 ? y : b < 0 ? x : mergeTypes(x, y);
-          }),
-        );
-      } else {
-        types.set(
-          scope,
-          projections(scope).map(({ expression: item, values }) => {
-            if (values)
-              return values.reduce<OutputType>((type, value) => mergeTypes(type, outputType(value)), null);
-            // Generated wildcard columns are separate from the annotated SQL tree.
-            if (!item.parent) annotate(item);
-            return outputType(item);
-          }),
-        );
-      }
-    }
-    return statement;
+    const tree = buildScope(expr, { ...options, validate: false });
+    annotateScopeTypes(tree);
+    return tree.statement;
   }
   for (const node of [...expr.walk(false)].reverse()) node.type = infer(node);
   return expr;
+}
+
+/** Keep positional types for rewrites that also need the query's source bindings. */
+export function annotateScopeTypes({ scopes, schema, root }: ReturnType<typeof buildScope>) {
+  const types = new Map<Scope, OutputType[]>();
+  const nullColumns = new WeakSet<e.Expression>();
+  const outputType = (node: e.Expression | undefined): OutputType => {
+    while (node instanceof e.Alias || node instanceof e.Paren) node = node.child('this');
+    return node instanceof e.Null || (node && nullColumns.has(node)) ? null : node?.type;
+  };
+  for (const scope of scopes) {
+    const annotate = (expr: e.Expression) => {
+      for (const node of [...localNodes(expr)].reverse()) {
+        if (node instanceof e.Query) continue;
+        const type = node instanceof e.Column ? fieldType(scope, node, schema, types) : infer(node);
+        if (type === null) nullColumns.add(node);
+        node.type = type ?? undefined;
+      }
+    };
+    annotate(scope.expression);
+    if (scope === root) continue;
+    if (scope.branches.length) {
+      const [left, right] = scope.branches;
+      const byName = scope.expression.args.byName;
+      const names = byName ? indexColumns(left!.outputNames, unionKey) : undefined;
+      const other = byName ? indexColumns(right!.outputNames, unionKey) : undefined;
+      types.set(
+        scope,
+        scope.outputNames.map((name, index) => {
+          const a = names ? (names.get(unionKey(name)) ?? -1) : index;
+          const b = other ? (other.get(unionKey(name)) ?? -1) : index;
+          const x = types.get(left!)?.[a],
+            y = types.get(right!)?.[b];
+          return a < 0 ? y : b < 0 ? x : mergeTypes(x, y);
+        }),
+      );
+    } else {
+      types.set(
+        scope,
+        projections(scope).map(({ expression: item, values }) => {
+          if (values)
+            return values.reduce<OutputType>((type, value) => mergeTypes(type, outputType(value)), null);
+          // Generated wildcard columns are separate from the annotated SQL tree.
+          if (!item.parent) annotate(item);
+          return outputType(item);
+        }),
+      );
+    }
+  }
+  return types;
 }
