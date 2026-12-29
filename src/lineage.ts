@@ -8,6 +8,7 @@ import {
   usesByName,
 } from './projections.js';
 import { OptimizeError } from './errors.js';
+import { selectAliases } from './select-aliases.js';
 import { inputColumn } from './lambda.js';
 import { parseOne } from './parser.js';
 import { queryTargets, writeColumns, type WriteColumn } from './write-lineage.js';
@@ -75,6 +76,13 @@ function tracer(options: AnalysisOptions) {
   function describe(scope: Scope) {
     const items = projections(scope);
     const names = items.map(outputName);
+    const aliases = new Map<e.Column, number>();
+    const references = selectAliases(scope);
+    if (references.size) {
+      // Star expansion can shift the position of an alias in the output list.
+      const positions = new Map(items.map((item, i) => [item.expression, i]));
+      for (const [column, alias] of references) aliases.set(column, positions.get(alias)!);
+    }
     const normalize = usesByName(scope.expression) ? unionKey : key;
     const windows = new Map<string, e.Expression | null>();
     for (const definition of scope.expression.list('windows')) {
@@ -83,6 +91,7 @@ function tracer(options: AnalysisOptions) {
     }
     return {
       items,
+      aliases,
       names,
       normalize,
       windows,
@@ -160,7 +169,7 @@ function tracer(options: AnalysisOptions) {
     const item = projection.expression;
     const node = new LineageNode(id, item, scope.expression);
     nodes.set(cacheKey, node);
-    const { children, add, follow, followValue } = dependencies(scope, windows);
+    const { children, add, follow, followValue } = dependencies(scope, windows, prefix);
     if (projection.sources) {
       const field = item instanceof e.Alias ? item.name : item.outputName;
       for (const source of projection.sources) add(source, field, projection.position);
@@ -181,7 +190,7 @@ function tracer(options: AnalysisOptions) {
     return node;
   }
   const expanded = new Map<Binding, Map<number | string, LineageNode>>();
-  function dependencies(scope: Scope, windows: Map<string, e.Expression | null>) {
+  function dependencies(scope: Scope, windows: Map<string, e.Expression | null>, prefix = '') {
     const children = new Map<string, LineageNode>();
     const add = (binding: Binding, field: string, position?: number) => {
       const ref = binding.alias + '.' + field;
@@ -240,6 +249,11 @@ function tracer(options: AnalysisOptions) {
       }
     };
     const follow = (col: e.Column) => {
+      const index = outputs(scope).aliases.get(col);
+      if (index !== undefined) {
+        children.set('alias:' + index, visit(scope, index, prefix));
+        return;
+      }
       const matches = scope.resolve(col, validate);
       if (!matches.length) children.set(col.sql(), new LineageNode(col.sql(), col, scope.expression));
       for (const binding of matches) add(binding, col.name);

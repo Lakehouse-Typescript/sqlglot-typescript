@@ -65,6 +65,20 @@ A schema accepts column-type mappings, column-name arrays or nested catalog and 
 
 `lineage(name, sql)` returns a graph with `downstream` dependencies and a deduplicated list of physical `leaves`. A zero-based number selects a projection by position. Pass `null` for a map of output names. Supply `sources` to trace a named SQL model through its definition. Lineage tracks values used by the projection. Use `findTables` for statement-wide table dependencies including write targets.
 
+In a recursive CTE, a value can move between columns on successive rows.
+Here `node` starts with the employee ID and receives the manager ID on the next row.
+Use `walk()` to visit each graph node once, including when dependencies form a cycle.
+
+```ts
+const paths = `WITH RECURSIVE paths(node, parent) AS (
+  SELECT id, manager_id FROM employees
+  UNION ALL
+  SELECT parent, NULL FROM paths WHERE parent IS NOT NULL
+) SELECT node FROM paths`;
+console.log(lineage('node', paths).leaves);
+// [ 'employees.id', 'employees.manager_id' ]
+```
+
 Named arguments keep their labels as identifiers. For example, in
 `SELECT struct_pack(customer := name) AS details FROM orders`, qualification
 produces `customer := orders.name` and lineage traces `details` to `orders.name`.
@@ -190,6 +204,18 @@ const rows = execute('SELECT id FROM events WHERE id >= ? ORDER BY id', {
   parameters: [2],
 });
 // [{ id: 2 }]
+```
+
+Use the full table path as the input key for both `execute` and `executeRows`.
+This lets one query compare tables with the same name in different schemas.
+Catalog paths such as `warehouse.sales.orders` work the same way.
+
+```ts
+const changes = execute(
+  'SELECT s.id, s.amount - a.amount AS delta FROM sales.orders s JOIN archive.orders a ON s.id = a.id',
+  { tables: { 'sales.orders': [{ id: 2, amount: 25 }], 'archive.orders': [{ id: 2, amount: 7 }] } },
+);
+// [{ id: 2, delta: 18 }]
 ```
 
 Use unique aliases for object rows. For example, `SELECT o.id AS order_id, r.id AS receipt_id` keeps both keys in a left join. `execute` raises `UnsupportedError` when two values would share an object key. Node.js 22.15 checks the first result row and returns `[]` for empty results. Runtimes with SQLite column metadata check the projection before execution.

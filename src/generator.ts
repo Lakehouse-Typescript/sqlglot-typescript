@@ -6,6 +6,8 @@ import { annotateTypes } from './types.js';
 import { qualify } from './optimizer.js';
 import { eliminateQualify } from './qualify-filter.js';
 import { eliminateDistinctOn } from './distinct-on.js';
+import { lowerFilteringJoins } from './filtering-joins.js';
+import { lowerSelectAliases } from './select-aliases.js';
 import { alignByName } from './by-name.js';
 import { isMultiset, lowerMultisets } from './multiset.js';
 import { duckBooleanCast, duckIntegerCast, duckLike } from './duckdb-sqlite.js';
@@ -26,17 +28,6 @@ export function generate(expression: e.Expression, options: GenerateOptions | Di
     (expression instanceof e.Query || expression instanceof e.Create || expression instanceof e.Insert)
   ) {
     const selects = expression.findAll(e.Select);
-    if (generator.dialect.is('sqlite') && selects.some((s) => s.args.qualify)) {
-      // Number the entire statement before moving windows or comparing their SQL.
-      // Identical text can contain different anonymous parameters.
-      if (expression.findAll(e.Placeholder).some((p) => p.args.slot)) {
-        expression = expression.transform((node) => {
-          if (node instanceof e.Placeholder && node.name === '?' && node.args.slot)
-            node.set('this', '?' + node.args.slot);
-          return node;
-        });
-      }
-    }
     const orderedSet =
       generator.dialect.is('sqlite') &&
       expression
@@ -154,10 +145,25 @@ export class Generator {
         ((node instanceof e.Insert || node instanceof e.Create) && node.expression instanceof e.Query))
     ) {
       const report = (reason: string) => this.unsupported(reason);
+      // Moving a window into SELECT or a join predicate into WHERE can reorder
+      // anonymous arguments. Preserve the original positions across the statement.
+      const filtering = node.findAll(e.Join).some((join) => join.isFiltering);
+      if ((filtering || node.find(e.Qualify)) && node.find(e.Placeholder)) {
+        node = node.transform((part) => {
+          if (part instanceof e.Placeholder) {
+            if (part.name === '?' && part.args.slot) part.set('this', '?' + part.args.slot);
+            if (filtering && /^\$\d+$/.test(part.name)) part.set('this', '?' + part.name.slice(1));
+          }
+          return part;
+        });
+      }
       const queries = node.findAll(e.Query);
+      if (queries.some((query) => query instanceof e.Select && query.args.read === 'duckdb'))
+        node = lowerSelectAliases(node, this.options.schema, report);
       if (queries.some((query) => query instanceof e.Union && query.args.byName))
         node = alignByName(node, this.options.schema, report);
       if (queries.some(isMultiset)) node = lowerMultisets(node, this.options.schema, report);
+      if (filtering) node = lowerFilteringJoins(node, this.options.schema);
     }
     let sql = this.render(node);
     if (node.args.apply && !(node instanceof e.Star))
@@ -281,7 +287,16 @@ export class Generator {
     if (n instanceof e.Query) return this.query(n);
     if (n instanceof e.From) return a.from ? this.sources(n) : body();
     if (n instanceof e.Join) {
-      const join = a.this ? spaced(n.text('kind'), a.straight ? 'STRAIGHT_JOIN' : 'JOIN', body()) : '';
+      let kind = n.text('kind');
+      if (d.is('sqlite') && n.isFiltering) {
+        this.unsupported(
+          'SQLite needs a left SEMI or ANTI JOIN with a stable, qualified ON condition or resolvable USING keys. Supply a schema or isolate complex joins in a subquery.',
+        );
+        // Even in warning mode, prevent SQLite from reading SEMI or ANTI
+        // as the preceding table's alias and silently running an inner join.
+        if (kind === 'SEMI' || kind === 'ANTI') kind = 'LEFT ' + kind;
+      }
+      const join = a.this ? spaced(kind, a.straight ? 'STRAIGHT_JOIN' : 'JOIN', body()) : '';
       if (a.expressions) return n.text('kind') + ' JOIN ' + list();
       let sql = join;
       if (a.nested) {

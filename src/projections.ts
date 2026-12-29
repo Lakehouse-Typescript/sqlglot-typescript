@@ -84,8 +84,12 @@ function expand(scope: Scope, item: e.Expression, nested?: Map<Scope, Projection
         child &&
         !nested.has(child) &&
         (child.branches.length || child.expression.selects.some((v) => v.isStar))
-      )
+      ) {
+        // A recursive BY NAME branch can expand a star over its own CTE.
+        // Mark it in progress while resolving the available identifiers.
+        nested.set(child, []);
         nested.set(child, resolveProjections(child, nested));
+      }
     }
   }
   const identifier = (source: Binding, position: number) =>

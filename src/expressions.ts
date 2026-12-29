@@ -406,7 +406,11 @@ export class Values extends Query {
 export class Subquery extends Query {}
 export class Block extends Expression {}
 export class From extends Expression {}
-export class Join extends Expression {}
+export class Join extends Expression {
+  get isFiltering(): boolean {
+    return /\b(SEMI|ANTI)\b/.test(this.text('kind'));
+  }
+}
 export class Where extends Expression {}
 export class Having extends Expression {}
 export class Qualify extends Expression {}

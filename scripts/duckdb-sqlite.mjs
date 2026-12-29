@@ -10,6 +10,7 @@ const connection = await duck.connect();
 const sqlite = new DatabaseSync(':memory:');
 const schema = {
   sales: { id: 'INT', region: 'TEXT', revenue: 'INT', orders: 'INT', entered: 'TEXT' },
+  exclusions: { region: 'TEXT', orders: 'INT' },
   samples: { id: 'INT', label: 'TEXT', start_day: 'DATE', end_day: 'DATE' },
 };
 
@@ -53,6 +54,20 @@ const queries = [
   'SELECT region, COUNT(*) AS n FROM sales GROUP BY ALL HAVING COUNT(*) > 1 ORDER BY ALL',
   'SELECT region, revenue / orders AS ratio FROM sales QUALIFY ROW_NUMBER() OVER (PARTITION BY region ORDER BY id) = 1 ORDER BY region',
 ];
+for (const kind of ['SEMI', 'ANTI']) {
+  queries.push(
+    `SELECT * FROM sales ${kind} JOIN exclusions USING (region) ORDER BY id`,
+    `SELECT * FROM sales ${kind} JOIN exclusions USING (region, orders) ORDER BY id`,
+    `SELECT s.id FROM sales s ${kind} JOIN exclusions x ON s.region IS NOT DISTINCT FROM x.region ORDER BY s.id`,
+    `SELECT s.id FROM sales s ${kind} JOIN exclusions x ON s.region = x.region AND s.orders >= x.orders WHERE s.id = 1 OR s.id >= 3 ORDER BY s.id`,
+    `SELECT s.id FROM sales s ${kind} JOIN (SELECT region FROM exclusions WHERE orders > 99) x USING (region) ORDER BY s.id`,
+    `SELECT region, COUNT(*) AS n FROM sales ${kind} JOIN exclusions USING (region) GROUP BY ALL ORDER BY ALL`,
+    `SELECT s.id FROM sales s ${kind} JOIN exclusions e USING (region) JOIN samples x ON s.id = x.id ORDER BY s.id`,
+    `SELECT s.id FROM sales s ${kind} JOIN exclusions e USING (region) ANTI JOIN exclusions f USING (region, orders) ORDER BY s.id`,
+    `WITH chosen AS (SELECT * FROM sales ${kind} JOIN exclusions USING (region)) SELECT * FROM chosen ORDER BY id LIMIT 2`,
+    `SELECT s.id FROM sales s ${kind} JOIN exclusions e USING (region) QUALIFY ROW_NUMBER() OVER (ORDER BY s.id) = 1`,
+  );
+}
 for (const expr of [
   'revenue',
   'revenue + 1',
@@ -157,6 +172,8 @@ try {
   for (const sql of [
     'CREATE TABLE sales (id INTEGER PRIMARY KEY, region VARCHAR, revenue INTEGER, orders INTEGER, entered VARCHAR)',
     "INSERT INTO sales VALUES (1,'north',5,2,'2025-09-08'), (2,'south',7,4,'2026-01-13'), (3,'north',-17,3,'2026-01-21'), (4,NULL,NULL,1,NULL), (5,'west',9,NULL,'2024-02-29')",
+    'CREATE TABLE exclusions (region VARCHAR, orders INTEGER)',
+    "INSERT INTO exclusions VALUES ('north', 2), ('north', 2), ('east', 4), (NULL, 1)",
     'CREATE TABLE samples (id INTEGER PRIMARY KEY, label VARCHAR, start_day DATE, end_day DATE)',
     `INSERT INTO samples VALUES
       (1, 'Paris', '1969-12-31', '1970-01-01'),

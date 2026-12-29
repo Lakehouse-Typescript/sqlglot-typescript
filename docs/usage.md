@@ -53,6 +53,38 @@ node dist/cli.js --ast 'SELECT a + 1 AS b'
 
 Use `--strict` to turn reported translation warnings into errors. `--dialects` lists the registered profiles.
 
+## Reuse a DuckDB calculation
+
+With `read: 'duckdb'`, a later expression in the same `SELECT` can use an earlier alias.
+Here `total` includes both the calculated subtotal and the tax. The same query runs
+against local rows and traces back to all three inputs.
+
+```js
+import { lineage, transpile } from 'sqlglot-typescript';
+import { execute } from 'sqlglot-typescript/executor';
+
+const sql = `SELECT price * qty AS subtotal, subtotal + tax AS total
+             FROM orders WHERE total >= ?`;
+const options = { read: 'duckdb', schema: { orders: ['price', 'qty', 'tax'] } };
+
+console.log(lineage('total', sql, options).leaves);
+// [ 'orders.price', 'orders.qty', 'orders.tax' ]
+
+const tables = { orders: [{ price: 100, qty: 2, tax: 10 }] };
+console.log(execute(sql, { ...options, tables, parameters: [200] }));
+// [ { subtotal: 200, total: 210 } ]
+
+const [sqlite] = transpile(sql, { ...options, write: 'sqlite', unsupportedLevel: 'raise' });
+console.log(sqlite);
+```
+
+Known input columns take priority over aliases. Supply a schema when a table might
+already contain a field named `subtotal` or `total`. The executor also reads field
+names from the rows. SQLite translation expands arithmetic and common built-in
+functions, keeping each parameter in its original slot. For volatile functions,
+custom functions and scalar subqueries, calculate the value in a separate query
+and reuse the resulting column.
+
 ## Trace a named model
 
 Pass each model's SQL through `sources`. A declared column list on a view or table

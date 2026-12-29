@@ -16,9 +16,17 @@ Read SQL from an argument, --file or stdin.
       --lineage NAME   Print physical source columns for one projection
       --dialects       List dialect names
   -f, --file PATH      Read a UTF-8 SQL file
-  -h, --help           Show this help`;
+  -h, --help           Show this help
+      --version        Print the installed version
+
+Example:
+  sqlglot-typescript --tables 'SELECT id FROM orders'`;
 
 function main(): void {
+  if (process.argv.length === 3 && process.argv[2] === '--version') {
+    console.log(JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version);
+    return;
+  }
   const { values, positionals } = parseArgs({
     allowPositionals: true,
     options: {
@@ -70,6 +78,10 @@ try {
   main();
 } catch (err) {
   if (err instanceof ParseError) console.error(JSON.stringify(err.errors));
+  else if (err instanceof TypeError && 'code' in err && String(err.code).startsWith('ERR_PARSE_ARGS_'))
+    console.error(
+      `${err.message.split('. To specify a positional argument')[0]}\nRun sqlglot-typescript --help for usage.`,
+    );
   else console.error(err instanceof Error ? err.message : String(err));
   process.exitCode = 1;
 }

@@ -1,9 +1,9 @@
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue, type StatementSync } from 'node:sqlite';
 import type { ParseOptions } from './dialects.js';
-import { Query, type Sql } from './expressions.js';
+import { Identifier, Query, Table, toIdentifier, type Sql } from './expressions.js';
 import { UnsupportedError } from './errors.js';
-import { expressionOf } from './scope.js';
-import { MappingSchema, type Schema } from './schema.js';
+import { buildScope, expressionOf, key, type Scope } from './scope.js';
+import { MappingSchema, tableName, type Schema } from './schema.js';
 import { tokenize } from './tokenizer.js';
 
 export type Row = Readonly<Record<string, SQLInputValue | boolean>>;
@@ -22,6 +22,67 @@ function affinity(type: string): string {
   if (/REAL|FLOA|DOUB|DECIMAL|NUMERIC/i.test(type)) return 'REAL';
   if (/CHAR|TEXT|STRING/i.test(type)) return 'TEXT';
   return 'BLOB';
+}
+
+// Tables live in one in-memory database, each under its full input key. Keep
+// dotted keys quoted and use main so a same-named CTE cannot hide a qualified
+// source. Rebind column qualifiers in their own SELECT, including correlations.
+function bindPaths(query: Query, names: Set<string>, schema: MappingSchema) {
+  if (!names.size) return query;
+  const paths = new Map<string, string[]>();
+  for (const table of query.findAll(Table)) {
+    if (!table.db || !(table.this instanceof Identifier)) continue;
+    const path = tableName(table);
+    if (!names.has(key(path))) continue;
+    paths.set(
+      key(path),
+      table.parts.map((part) => key(part.name)),
+    );
+    table
+      .set('prefix', undefined)
+      .set('catalog', undefined)
+      .set('db', toIdentifier('main'))
+      .set('this', toIdentifier(path, true));
+    schema.addTable('main.' + path, Object.fromEntries(schema.get(path)!));
+  }
+  if (!paths.size) return query;
+  const tree = buildScope(query, { validate: false });
+  for (const scope of tree.scopes) {
+    for (const column of scope.columns) {
+      if (!column.table) continue;
+      const parts = column.parts.slice(0, -1).map((part) => key(part.name));
+      const qualifier = parts.join('.');
+      for (let current: Scope | undefined = scope; current; current = current.parent) {
+        const matches = current.relations.filter(({ relation, alias }) => {
+          if (key(alias) === qualifier) return true;
+          if (!(relation instanceof Table) || relation.alias || relation.db !== 'main') return false;
+          const path = paths.get(key(relation.name));
+          return (
+            path &&
+            parts.length <= path.length &&
+            parts.every((part, i) => part === path[path.length - parts.length + i])
+          );
+        });
+        if (!matches.length) continue;
+        if (matches.length > 1) throw new UnsupportedError('Ambiguous table qualifier ' + column.table);
+        const { relation } = matches[0]!;
+        if (
+          relation instanceof Table &&
+          !relation.alias &&
+          relation.db === 'main' &&
+          paths.has(key(relation.name))
+        ) {
+          column
+            .set('prefix', undefined)
+            .set('catalog', undefined)
+            .set('db', undefined)
+            .set('table', toIdentifier(relation.name, true));
+        }
+        break;
+      }
+    }
+  }
+  return tree.statement;
 }
 
 type Bindings = [Record<string, SQLInputValue>, ...SQLInputValue[]];
@@ -58,10 +119,12 @@ function run<T>(
   if (!(query instanceof Query)) throw new UnsupportedError('Execution expects one query');
   const schema = options.schema instanceof MappingSchema ? options.schema : new MappingSchema(options.schema);
   const inputSchema = new MappingSchema();
+  const names = new Set<string>();
   const db = new DatabaseSync(':memory:');
   try {
     db.exec('BEGIN');
     for (const [name, rows] of Object.entries(options.tables ?? {})) {
+      if (name.includes('.')) names.add(key(name));
       const columns = new Set(schema.columnNames(name));
       for (const row of rows) for (const field of Object.keys(row)) columns.add(field);
       if (!columns.size) throw new TypeError('Supply a schema for empty table ' + name);
@@ -87,7 +150,7 @@ function run<T>(
     }
     db.exec('COMMIT');
     const statement = db.prepare(
-      query.sql({
+      bindPaths(query, names, inputSchema).sql({
         dialect: 'sqlite',
         unsupportedLevel: 'raise',
         schema: inputSchema.empty ? undefined : inputSchema,

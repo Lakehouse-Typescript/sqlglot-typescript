@@ -1,12 +1,14 @@
-# SQLGlot TypeScript — SQL parser, transpiler and column lineage
+# SQLGlot TypeScript
 
-Translate SQL between dialects, edit syntax trees and trace output columns to their source tables. This independent TypeScript implementation of [SQLGlot](https://github.com/tobymao/sqlglot) ships as ES modules with zero runtime dependencies.
+Translate a SQL Server query to PostgreSQL, change which tables it reads or trace a calculated column back to its inputs. You can edit the parsed syntax tree and turn it back into SQL.
+
+This independent TypeScript implementation of [SQLGlot](https://github.com/tobymao/sqlglot) ships as ES modules with zero runtime dependencies.
 
 Node.js 22.15+ · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/sqlglot-typescript/blob/main/FEATURES.md) · [Query transformations and CLI](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notices](NOTICE)
 
 ## Quick start
 
-From the checkout, build the package and run the [orders example](examples/orders.mjs).
+Build the package and run the [orders example](examples/orders.mjs) from the repository root.
 
 ```sh
 npm ci
@@ -14,7 +16,11 @@ npm run build
 node examples/orders.mjs
 ```
 
-Save this as `demo.mjs` and run `node demo.mjs`. The first query translates SQL Server’s `TOP 5` to PostgreSQL’s `LIMIT 5`. The second traces revenue through a common table expression to two input columns.
+The printed Spark SQL reads from `archive.orders`. The lineage check uses the original query, so it traces `revenue` back to `sales.orders.unit_price` and `sales.orders.quantity`.
+
+## Translate SQL and trace a column
+
+Save this as `demo.mjs` in the repository root and run `node demo.mjs`. Notice how `TOP 5` moves to the end of the first query as `LIMIT 5`. In the second query, `lineage` follows `revenue` through `subtotal` to the two columns multiplied together.
 
 ```js
 import { transpile, lineage } from 'sqlglot-typescript';

@@ -194,9 +194,13 @@ class Reader {
       this.positional.length = 0;
       const node = this.statement();
       if (this.peek() && !this.is(';')) this.fail('Unexpected token ' + this.peek()!.value);
-      // QUALIFY can move a window ahead of WHERE. Keep the original slots even
-      // after serialization, when source offsets and token order are gone.
-      if (this.positional.length > 1 && node.find(e.Qualify)) {
+      // Join and window rewrites can move parameters and alias expansion can repeat even one.
+      // Record source order now so serialized trees keep their original bindings.
+      if (
+        (this.positional.length > 1 &&
+          (node.find(e.Qualify) || node.findAll(e.Join).some((j) => j.isFiltering))) ||
+        (this.positional.length && this.dialect.is('duckdb') && node.find(e.Alias))
+      ) {
         let slot = 0;
         for (const parameter of this.positional) {
           if (parameter.name === '?') parameter.set('slot', ++slot);
@@ -472,7 +476,10 @@ class Reader {
       );
     if (select.args.windows && !select.args.qualify && this.take('QUALIFY'))
       select.set('qualify', new e.Qualify({ this: this.expr() }));
-    if (this.dialect.is('duckdb')) select.child('qualify')?.set('read', this.dialect.name);
+    if (this.dialect.is('duckdb')) {
+      select.child('qualify')?.set('read', this.dialect.name);
+      if (select.expressions.some((item) => item instanceof e.Alias)) select.set('read', this.dialect.name);
+    }
     return this.mark(select, start);
   }
   private order(): e.Order {
@@ -1148,7 +1155,8 @@ class Reader {
       if (this.isSparkVariable()) return this.idOrVariable();
       this.next();
       const parameter = new e.Placeholder({ this: t.value });
-      if (t.value.startsWith('?')) this.positional.push(parameter);
+      if (t.value.startsWith('?') || (this.dialect.is('duckdb') && /^\$\d+$/.test(t.value)))
+        this.positional.push(parameter);
       return parameter;
     }
     if (t.kind !== 'word' && t.kind !== 'op') {

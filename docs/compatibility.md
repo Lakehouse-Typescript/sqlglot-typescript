@@ -59,13 +59,14 @@ The package check builds a tarball, installs it offline into a fresh directory, 
 
 Run `npm run test:duckdb-sqlite` with an available `@duckdb/node-api` package.
 Set `DUCKDB_REFERENCE` to its absolute package directory to use an existing installation.
-The script compares 286 DuckDB-to-SQLite translations and six SQLite-to-DuckDB translations
+The script compares 306 DuckDB-to-SQLite translations and six SQLite-to-DuckDB translations
 over identical in-memory tables in both engines.
 It compares ordered values across integer and fractional division, grouping, filtering, dates,
 nullable values, wildcard projections, pattern matching, integer casts, split fields and calendar boundaries.
 
 For DuckDB to SQLite, the following cases use built-in SQLite operations.
 
+- `SEMI JOIN` and `ANTI JOIN` use correlated `EXISTS` and `NOT EXISTS`. Each matching or unmatched left row appears once, even when the lookup table contains duplicate keys. Use `USING (region, account)` for matching keys or qualify both sides of an `ON` predicate. Supply a schema to resolve bare column names. For a later `RIGHT` or `FULL JOIN`, put the filtering join in a CTE first.
 - `DISTINCT ON` selects one row per key with `ROW_NUMBER()` and applies the final ordering and pagination to those rows. Include a unique tie-breaker in `ORDER BY` for repeatable results. Give computed outputs unique aliases and supply a schema for table wildcards. A CTE with named outputs can also provide the column names.
 - Date arithmetic supports integer day offsets, date subtraction and whole intervals from years through seconds applied to dates. Calendar shifts keep the day where possible and use the last valid day in shorter months. Pass a schema for date columns. Date results use ISO text.
 - Boolean casts recognize DuckDB truth and falsehood literals, predicates, and typed numeric and boolean inputs. Strict mode reports ambiguous text casts.

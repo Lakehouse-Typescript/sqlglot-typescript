@@ -172,6 +172,7 @@ export function buildScope(input: e.Sql, options: AnalysisOptions = {}): ScopeTr
     outer: Map<string, Binding>,
     parent?: Scope,
     statementWith?: e.Expression,
+    recursive?: Binding,
   ): Scope => {
     const scope = new Scope(query, parent);
     const ctes = new Map(outer);
@@ -182,8 +183,9 @@ export function buildScope(input: e.Sql, options: AnalysisOptions = {}): ScopeTr
         const name = key(cte.alias);
         const binding: Binding = { alias: cte.alias, relation: cte, columns: aliases(cte) };
         binding.explicitColumns = !!binding.columns;
-        if (withNode?.args.recursive) ctes.set(name, binding);
-        binding.scope = build(queryOf(cte.child('this')!), ctes);
+        const self = withNode?.args.recursive ? binding : undefined;
+        if (self) ctes.set(name, self);
+        binding.scope = build(queryOf(cte.child('this')!), ctes, undefined, undefined, self);
         binding.columns = withAliases(binding.columns, binding.scope.outputNames);
         scope.children.push(binding.scope);
         scope.ctes.set(name, binding);
@@ -266,7 +268,7 @@ export function buildScope(input: e.Sql, options: AnalysisOptions = {}): ScopeTr
         for (const nested of join.list('nested')) joinTo(right, nested);
 
         const kind = join.text('kind');
-        const filtering = /\b(SEMI|ANTI)\b/.test(kind);
+        const filtering = join.isFiltering;
         if (filtering || left !== scope || hasRightFilter) {
           const inputs = snapshot(left);
           addInputs(inputs, right);
@@ -308,11 +310,14 @@ export function buildScope(input: e.Sql, options: AnalysisOptions = {}): ScopeTr
       const hasRightFilter = joins.some((join) => /\bRIGHT (?:SEMI|ANTI)\b/.test(join.text('kind')));
       for (const join of joins) joinTo(scope, join);
     } else if (query instanceof e.Union || query instanceof e.Except || query instanceof e.Intersect) {
-      for (const branch of [query.child('this')!, query.expression!]) {
-        const child = build(queryOf(branch), ctes, parent);
-        scope.branches.push(child);
-        scope.children.push(child);
-      }
+      // All arms of a left-associated UNION refer to the whole CTE. The anchor
+      // supplies its column positions before the first recursive arm is bound.
+      if (recursive) recursive.scope ??= scope;
+      const left = build(queryOf(query.child('this')!), ctes, parent, undefined, recursive);
+      if (recursive) recursive.columns = withAliases(recursive.columns, left.outputNames);
+      const right = build(queryOf(query.expression!), ctes, parent);
+      scope.branches.push(left, right);
+      scope.children.push(left, right);
     }
     if (query instanceof e.Select || query instanceof e.Values) {
       for (const sub of localNodes(query)) {

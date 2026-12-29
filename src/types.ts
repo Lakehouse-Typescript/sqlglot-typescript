@@ -1,4 +1,5 @@
 import * as e from './expressions.js';
+import { selectAliases } from './select-aliases.js';
 import { indexColumns, physicalColumn, projections, unionKey } from './projections.js';
 import { buildScope, expressionOf, key, localNodes, type AnalysisOptions, type Scope } from './scope.js';
 
@@ -95,15 +96,26 @@ export function annotateScopeTypes({ scopes, schema, root }: ReturnType<typeof b
     return node instanceof e.Null || (node && nullColumns.has(node)) ? null : node?.type;
   };
   for (const scope of scopes) {
+    const aliases = selectAliases(scope);
     const annotate = (expr: e.Expression) => {
       for (const node of [...localNodes(expr)].reverse()) {
         if (node instanceof e.Query) continue;
-        const type = node instanceof e.Column ? fieldType(scope, node, schema, types) : infer(node);
+        const alias = node instanceof e.Column ? aliases.get(node) : undefined;
+        const type = alias
+          ? outputType(alias.child('this'))
+          : node instanceof e.Column
+            ? fieldType(scope, node, schema, types)
+            : infer(node);
         if (type === null) nullColumns.add(node);
         node.type = type ?? undefined;
       }
     };
-    annotate(scope.expression);
+    // Make preceding aliases available before inferring the expressions that use them.
+    if (aliases.size) {
+      for (const item of scope.expression.iterExpressions()) {
+        if (!(item instanceof e.With || item instanceof e.Query)) annotate(item);
+      }
+    } else annotate(scope.expression);
     if (scope === root) continue;
     if (scope.branches.length) {
       const [left, right] = scope.branches;

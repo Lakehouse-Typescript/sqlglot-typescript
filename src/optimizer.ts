@@ -1,5 +1,6 @@
 import * as e from './expressions.js';
 import { OptimizeError } from './errors.js';
+import { selectAliases } from './select-aliases.js';
 import { lambdaBinding } from './lambda.js';
 import { buildScope, expressionOf, key, type AnalysisOptions } from './scope.js';
 import { projections, sourceIdentifier } from './projections.js';
@@ -31,7 +32,9 @@ export function qualify(input: e.Sql, options: OptimizeOptions = {}): e.Expressi
       query.set('expressions', expanded);
     }
     const aliases = new Set(query.expressions.filter((p) => p.alias).map((p) => key(p.alias)));
+    const references = selectAliases(scope);
     for (const col of scope.columns) {
+      if (references.has(col)) continue;
       if (!col.table && aliases.has(key(col.name))) {
         const filter = col.findAncestor(e.Qualify);
         // DuckDB resolves QUALIFY against input columns first, while ORDER BY prefers aliases.
@@ -41,7 +44,7 @@ export function qualify(input: e.Sql, options: OptimizeOptions = {}): e.Expressi
         } else if (
           filter ||
           (col.parent === query && col.argKey === 'distinctOn') ||
-          col.findAncestor(e.Order) ||
+          col.findAncestor(e.Order)?.parent === query ||
           col.findAncestor(e.Group) ||
           col.findAncestor(e.Having)
         )
