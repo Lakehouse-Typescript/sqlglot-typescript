@@ -17,7 +17,7 @@ export function qualify(input: e.Sql, options: OptimizeOptions = {}): e.Expressi
   for (const scope of scopes) {
     const query = scope.expression;
     if (!(query instanceof e.Select)) continue;
-    for (const source of scope.sources.values()) {
+    for (const source of scope.relations) {
       if (
         !source.relation.alias &&
         (source.relation instanceof e.Subquery || source.relation instanceof e.Values)

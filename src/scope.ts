@@ -56,13 +56,32 @@ export function localNodes(node: e.Expression): IterableIterator<e.Expression> {
   return node.walk(false, (v) => v !== node && (v instanceof e.Query || v instanceof e.With));
 }
 
-// An UNNEST argument sees the relations to its left, including earlier UNNEST outputs.
+// UNNEST sees its preceding inputs. A join condition sees both operands, even when only one is projected.
 function inputScope(scope: Scope, node: e.Expression): Scope {
   const table = node.findAncestor(e.Table);
   if (table)
-    for (const source of scope.sources.values())
+    for (const source of scope.relations)
       if (source.relation === table && source.unnest) return source.unnest.inputs;
+  if (scope.joinInputs.size) {
+    const join = node.findAncestor(e.Join);
+    if (join) return scope.joinInputs.get(join) ?? scope;
+  }
   return scope;
+}
+
+function addInputs(target: Scope, source: Scope) {
+  for (const [name, binding] of source.sources) {
+    if (target.sources.has(name)) throw new OptimizeError('Duplicate table alias ' + binding.alias);
+    target.sources.set(name, binding);
+  }
+  for (const [field, group] of source.merged) target.merged.set(field, group);
+  for (const field of source.using) target.using.add(field);
+}
+
+function snapshot(scope: Scope): Scope {
+  const inputs = new Scope(scope.expression, scope.parent);
+  addInputs(inputs, scope);
+  return inputs;
 }
 
 // A map supplies a key and a value. Ordinary arrays supply one output each.
@@ -81,6 +100,10 @@ function unnestSlots(inputs: Scope, call: e.Func, schema: MappingSchema): e.Expr
 }
 
 export class Scope {
+  /** All FROM inputs in declaration order, including the filtering side of SEMI and ANTI joins. */
+  readonly relations: Binding[] = [];
+  readonly joinInputs = new Map<e.Join, Scope>();
+  /** Relations visible to projections and later clauses. */
   readonly sources = new Map<string, Binding>();
   readonly using = new Set<string>();
   readonly merged = new Map<string, Binding[]>();
@@ -94,7 +117,7 @@ export class Scope {
   ) {}
   get columns(): e.Column[] {
     return [...localNodes(this.expression)].filter(
-      (v): v is e.Column => v instanceof e.Column && !!inputColumn(this, v),
+      (v): v is e.Column => v instanceof e.Column && !!inputColumn(inputScope(this, v), v),
     );
   }
   get outputNames(): string[] {
@@ -168,18 +191,12 @@ export function buildScope(input: e.Sql, options: AnalysisOptions = {}): ScopeTr
       }
     }
     if (query instanceof e.Select) {
-      const relations = [query.child('from')?.child('this')];
-      for (const join of query.list('joins')) {
-        relations.push(join.child('this'));
-        for (const nested of join.list('nested')) relations.push(nested.child('this'));
-      }
-      for (const rel of relations) {
-        if (!rel) continue;
-        const alias = rel.alias || (rel instanceof e.Table ? rel.name : '') || '_q_' + scope.sources.size;
+      const bind = (rel: e.Expression, left: Scope, target: Scope) => {
+        const alias = rel.alias || (rel instanceof e.Table ? rel.name : '') || '_q_' + scope.relations.length;
         const declared = aliases(rel);
         const source: Binding = { alias, relation: rel, explicitColumns: !!declared };
         if (rel instanceof e.Values || (rel instanceof e.Subquery && rel.this instanceof e.Query)) {
-          source.scope = build(queryOf(rel), ctes, rel.args.lateral ? scope : undefined);
+          source.scope = build(queryOf(rel), ctes, rel.args.lateral ? snapshot(left) : undefined);
           scope.children.push(source.scope);
         } else if (
           rel instanceof e.Table &&
@@ -187,9 +204,7 @@ export function buildScope(input: e.Sql, options: AnalysisOptions = {}): ScopeTr
           rel.this instanceof e.Func &&
           rel.this.sqlName === 'UNNEST'
         ) {
-          const inputs = new Scope(query, parent);
-          for (const [name, binding] of scope.sources) inputs.sources.set(name, binding);
-          for (const [name, bindings] of scope.merged) inputs.merged.set(name, bindings);
+          const inputs = snapshot(left);
           const width = (declared?.length ?? 0) - Number(!!rel.args.ordinality);
           const args = rel.this.expressions;
           const slots = width > args.length && args.length > 1 ? unnestSlots(inputs, rel.this, schema) : args;
@@ -238,30 +253,60 @@ export function buildScope(input: e.Sql, options: AnalysisOptions = {}): ScopeTr
         source.columns ??= source.scope?.outputNames;
         if (declared) source.columns = withAliases(declared, source.columns ?? []);
         if (source.columns) source.columnIndex = indexColumns(source.columns);
-        if (rel.parent instanceof e.Join) {
-          const keys = new Set(rel.parent.list('using').map((id) => key(id.name)));
-          const previous = [...scope.sources.values()];
-          if (rel.parent.text('kind').includes('NATURAL')) {
-            for (const left of previous)
-              for (const field of left.columnIndex?.keys() ?? [])
-                if (field !== '*' && source.columnIndex?.has(field)) keys.add(field);
+        if (target.sources.has(key(alias))) throw new OptimizeError('Duplicate table alias ' + alias);
+        scope.relations.push(source);
+        target.sources.set(key(alias), source);
+      };
+      const joinTo = (left: Scope, join: e.Expression) => {
+        const rel = join.child('this');
+        if (!rel) return;
+        if (!(join instanceof e.Join)) return bind(rel, left, left);
+        const right = new Scope(query, parent);
+        bind(rel, left, right);
+        for (const nested of join.list('nested')) joinTo(right, nested);
+
+        const kind = join.text('kind');
+        const filtering = /\b(SEMI|ANTI)\b/.test(kind);
+        if (filtering || left !== scope || hasRightFilter) {
+          const inputs = snapshot(left);
+          addInputs(inputs, right);
+          scope.joinInputs.set(join, inputs);
+        }
+        const keys = new Set(join.list('using').map((id) => key(id.name)));
+        const previous = [...left.sources.values()];
+        const next = [...right.sources.values()];
+        if (kind.includes('NATURAL')) {
+          for (const source of previous)
+            for (const field of source.columnIndex?.keys() ?? [])
+              if (field !== '*' && next.some((s) => s.columnIndex?.has(field))) keys.add(field);
+        }
+        const keepRight = filtering && kind.includes('RIGHT');
+        if (keepRight) {
+          left.sources.clear();
+          left.merged.clear();
+          left.using.clear();
+        }
+        if (!filtering || keepRight) addInputs(left, right);
+        for (const field of keys) {
+          const hasField = (v: Binding) =>
+            !v.columnIndex || v.columnIndex.has(field) || v.columnIndex.has('*');
+          const a = previous.filter(hasField);
+          const b = next.filter(hasField);
+          if (!a.length || !b.length) {
+            if (options.validate !== false) throw new OptimizeError('Unknown column ' + field + ' in USING');
+            continue;
           }
-          for (const field of keys) {
-            const hasField = (v: Binding) =>
-              !v.columnIndex || v.columnIndex.has(field) || v.columnIndex.has('*');
-            const left = previous.filter(hasField);
-            if (!left.length || !hasField(source)) {
-              if (options.validate !== false)
-                throw new OptimizeError('Unknown column ' + field + ' in USING');
-              continue;
-            }
-            scope.using.add(field);
-            scope.merged.set(field, [...left, source]);
+          if (!filtering) {
+            left.using.add(field);
+            left.merged.set(field, [...a, ...b]);
           }
         }
-        if (scope.sources.has(key(alias))) throw new OptimizeError('Duplicate table alias ' + alias);
-        scope.sources.set(key(alias), source);
-      }
+      };
+      const from = query.child('from')?.child('this');
+      if (from) bind(from, scope, scope);
+      const joins = query.list('joins');
+      const hasRightFilter = joins.some((join) => /\bRIGHT (?:SEMI|ANTI)\b/.test(join.text('kind')));
+      for (const join of joins) joinTo(scope, join);
     } else if (query instanceof e.Union || query instanceof e.Except || query instanceof e.Intersect) {
       for (const branch of [query.child('this')!, query.expression!]) {
         const child = build(queryOf(branch), ctes, parent);
