@@ -154,11 +154,30 @@ console.log(lineage('email', merge).leaves);
 // [ 'profiles.email', 'profiles.backup_email' ]
 ```
 
+Use `dbtQuery` with a model's unique ID and a compiled manifest from dbt Core or
+`dbt-typescript`. It returns the SQL, the adapter's dialect when present, and the
+upstream SQL models reachable through the model's refs.
+
+```ts
+import { readFile } from 'node:fs/promises';
+import { dbtQuery, lineage } from 'sqlglot-typescript';
+
+const manifest = JSON.parse(await readFile('target/manifest.json', 'utf8'));
+const { sql, ...options } = dbtQuery(manifest, 'model.trade.report');
+console.log(lineage('total', sql, options).leaves);
+```
+
+Ephemeral models appear inline as CTEs. Seeds, snapshots, sources, and models
+whose SQL is absent stay visible as physical inputs. Supply `read` for a custom
+adapter and `schema` to expand wildcards. Relation keys accept SQL quoting, so
+`raw."orders.main"` and `raw.orders.main` identify distinct inputs. Each
+analysis shares the definition of a model across repeated refs.
+
 The [dbt and OpenLineage example](../examples/dbt-openlineage.mjs) compiles a
-temporary dbt model, supplies its SQL through `sources` and traces a customer
-`MERGE` back to `raw.profiles`. The OpenLineage SDK validates a job event with
-a `columnLineage` facet. Both branches use `email`, so it appears once alongside
-`backup_email` in the output field's inputs.
+two-model project and traces a customer `MERGE` through a quoted alias back to
+`raw.profiles`. The OpenLineage SDK validates a job event with a `columnLineage`
+facet. Both branches use `email`, so it appears once alongside `backup_email`
+in the output field's inputs.
 
 With built checkouts of `dbt-typescript`, `openlineage-typescript` and
 `sqlglot-typescript` under one parent directory, run the example locally from

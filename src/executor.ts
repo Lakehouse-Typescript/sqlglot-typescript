@@ -3,7 +3,8 @@ import type { ParseOptions } from './dialects.js';
 import { Identifier, Query, Table, toIdentifier, type Sql } from './expressions.js';
 import { UnsupportedError } from './errors.js';
 import { buildScope, expressionOf, key, type Scope } from './analysis/scope.js';
-import { MappingSchema, tableName, type Schema } from './schema.js';
+import { MappingSchema, type Schema } from './schema.js';
+import { quotedTable, tableName } from './relations.js';
 import { tokenize } from './tokenizer.js';
 
 export type Row = Readonly<Record<string, SQLInputValue | boolean>>;
@@ -32,7 +33,11 @@ function bindPaths(query: Query, names: Set<string>, schema: MappingSchema) {
   const paths = new Map<string, string[]>();
   for (const table of query.findAll(Table)) {
     if (!table.db || !(table.this instanceof Identifier)) continue;
-    const path = tableName(table);
+    let path = tableName(table);
+    // Keep accepting the original flat keys for inputs with quoted dots.
+    if (!names.has(key(path))) {
+      path = table.parts.map((part) => part.name).join('.');
+    }
     if (!names.has(key(path))) continue;
     paths.set(
       key(path),
@@ -43,7 +48,7 @@ function bindPaths(query: Query, names: Set<string>, schema: MappingSchema) {
       .set('catalog', undefined)
       .set('db', toIdentifier('main'))
       .set('this', toIdentifier(path, true));
-    schema.addTable('main.' + path, Object.fromEntries(schema.get(path)!));
+    schema.addTable(table, Object.fromEntries(schema.get(path)!));
   }
   if (!paths.size) return query;
   const tree = buildScope(query, { validate: false });
@@ -117,13 +122,16 @@ function run<T>(
 ): T {
   const query = expressionOf(sql, options);
   if (!(query instanceof Query)) throw new UnsupportedError('Execution expects one query');
-  const schema = options.schema instanceof MappingSchema ? options.schema : new MappingSchema(options.schema);
+  const schema =
+    options.schema instanceof MappingSchema ? options.schema : new MappingSchema(options.schema, options);
   const inputSchema = new MappingSchema();
   const names = new Set<string>();
   const db = new DatabaseSync(':memory:');
   try {
     db.exec('BEGIN');
-    for (const [name, rows] of Object.entries(options.tables ?? {})) {
+    for (const [input, rows] of Object.entries(options.tables ?? {})) {
+      const table = quotedTable(input, options);
+      const name = table?.db ? tableName(table) : (table?.name ?? input);
       if (name.includes('.')) names.add(key(name));
       const columns = new Set(schema.columnNames(name));
       for (const row of rows) for (const field of Object.keys(row)) columns.add(field);

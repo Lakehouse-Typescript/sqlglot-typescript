@@ -73,7 +73,8 @@ export function queryTargets(
 export function writeColumns(statement: e.Merge | e.Update, options: AnalysisOptions): WriteColumn[] {
   const target = statement.child('this');
   if (!(target instanceof e.Table)) throw new OptimizeError('Expected a write target table');
-  const schema = options.schema instanceof MappingSchema ? options.schema : new MappingSchema(options.schema);
+  const schema =
+    options.schema instanceof MappingSchema ? options.schema : new MappingSchema(options.schema, options);
   const fields = schema.columnNames(target);
   const known = new Set(fields.map(key));
   const outputs = new Map<string, WriteColumn>();

@@ -19,6 +19,7 @@ export function format(sql: string, options: TranspileOptions = {}): string {
 export * from './schema.js';
 export * from './analysis/scope.js';
 export * from './analysis/lineage.js';
+export * from './analysis/dbt.js';
 export * from './diff.js';
 export * from './optimizer.js';
 export * from './types.js';

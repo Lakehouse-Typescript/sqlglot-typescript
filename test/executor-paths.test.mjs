@@ -129,3 +129,14 @@ test('catalog paths work with empty schemas, BigQuery identifiers and wide integ
     [{ id }],
   );
 });
+
+test('rendered relation names bind distinct tables when a component includes a dot', () => {
+  const tables = { '"raw"."orders.main"': [{ id: 7 }], 'raw.orders.main': [{ id: 9 }] };
+  assert.deepEqual(
+    execute(
+      'SELECT x.id AS line_id, y.id AS report_id FROM "raw"."orders.main" x CROSS JOIN raw.orders.main y',
+      { tables },
+    ),
+    [{ line_id: 7, report_id: 9 }],
+  );
+});

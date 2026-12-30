@@ -5,6 +5,7 @@ import { inputColumn } from '../lambda.js';
 import { projections, outputName, indexColumns, physicalColumn } from './projections.js';
 import { parseOne } from '../parser.js';
 import { MappingSchema, tableName, type Schema } from '../schema.js';
+import { modelSources } from './models.js';
 import { queryTargets } from './write-lineage.js';
 
 export interface AnalysisOptions extends ParseOptions {
@@ -162,11 +163,39 @@ export interface ScopeTree {
 /** The CTE namespace follows declaration order. Only correlated subqueries see outer columns. */
 export function buildScope(input: e.Sql, options: AnalysisOptions = {}): ScopeTree {
   const expression = expressionOf(input, options);
-  const schema = options.schema instanceof MappingSchema ? options.schema : new MappingSchema(options.schema);
-  const sources = new Map(Object.entries(options.sources ?? {}).map(([k, v]) => [key(k), v]));
+  const schema =
+    options.schema instanceof MappingSchema ? options.schema : new MappingSchema(options.schema, options);
+  const sources = modelSources(options.sources, options);
+  // Models have their own namespace. Reuse their scopes and keep aliases local to each reference.
+  type Definition = { scope: Scope; columns: string[]; declaredColumns?: e.Expression[] };
+  const definitions = new Map<string, Definition>();
   const resolving = new Set<string>();
   const scopes: Scope[] = [];
   const tables: e.Table[] = [];
+  function resolveModel(name: string, sql: e.Sql): Definition {
+    const cached = definitions.get(name);
+    if (cached) {
+      return cached;
+    }
+    if (resolving.has(name)) {
+      throw new OptimizeError('Circular SQL source ' + name);
+    }
+    resolving.add(name);
+    const statement = expressionOf(sql, options);
+    const body = queryOf(statement);
+    const root = build(body, new Map(), undefined, body === statement ? undefined : statement.child('with'));
+    const names = queryTargets({ statement, schema, root }, options);
+    const definition: Definition = { scope: root, columns: names.length ? names : root.outputNames };
+    if (names.length) {
+      definition.declaredColumns = statement
+        .list('columns')
+        .map((column) => (column instanceof e.ColumnDef ? column.child('this') : column))
+        .filter((column) => column instanceof e.Identifier);
+    }
+    resolving.delete(name);
+    definitions.set(name, definition);
+    return definition;
+  }
   const build = (
     query: e.Query,
     outer: Map<string, Binding>,
@@ -213,36 +242,20 @@ export function buildScope(input: e.Sql, options: AnalysisOptions = {}): ScopeTr
           source.unnest = { inputs, call: rel.this, slots };
         } else if (rel instanceof e.Table && rel.this instanceof e.Identifier) {
           const path = tableName(rel);
-          const cte = !rel.db ? ctes.get(key(path)) : undefined;
-          const sql = sources.get(key(path));
+          const cte = !rel.db ? ctes.get(key(rel.name)) : undefined;
+          const model = sources?.(rel);
           if (cte) {
             source.scope = cte.scope;
             source.explicitColumns ||= cte.explicitColumns;
             if (cte.explicitColumns) source.declaredColumns = cte.relation.child('alias')?.list('columns');
             source.columns = cte.columns;
-          } else if (sql !== undefined) {
-            if (resolving.has(key(path))) throw new OptimizeError('Circular SQL source ' + path);
-            resolving.add(key(path));
-            const definition = expressionOf(sql, options);
-            const body = queryOf(definition);
-            source.scope = build(
-              body,
-              new Map(),
-              undefined,
-              body === definition ? undefined : definition.child('with'),
-            );
-            // A named model exposes its destination names to the surrounding query.
-            const names = queryTargets({ statement: definition, schema, root: source.scope }, options);
-            if (names.length) {
-              source.explicitColumns = true;
-              source.columns = names;
-              source.declaredColumns = definition
-                .list('columns')
-                .map((column) => (column instanceof e.ColumnDef ? column.child('this') : column))
-                .filter((column) => column instanceof e.Identifier);
-            }
-            resolving.delete(key(path));
-            scope.children.push(source.scope);
+          } else if (model) {
+            const definition = resolveModel(model.name, model.sql);
+            source.scope = definition.scope;
+            source.columns = definition.columns;
+            source.explicitColumns ||= !!definition.declaredColumns;
+            source.declaredColumns = definition.declaredColumns;
+            scope.children.push(definition.scope);
           } else {
             tables.push(rel);
             source.physical = path;

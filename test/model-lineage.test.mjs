@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import test from 'node:test';
-import { lineage, parseOne, ParseError, qualify } from 'sqlglot-typescript';
+import { buildScope, findTables, lineage, parseOne, ParseError, qualify } from 'sqlglot-typescript';
 
 test('CREATE TABLE AS takes names from the destination and types from its query', () => {
   const sql = 'CREATE TABLE report ("Order ID", total) AS (SELECT k, price * qty FROM orders)';
@@ -85,4 +85,71 @@ test('COUNT(*) follows all source positions when a model renames duplicate proje
   assert.deepEqual(lineage('row_count', sql, { sources }).leaves, ['orders.k', 'orders.price']);
   const derived = 'SELECT COUNT(*) AS n FROM (SELECT k AS x, price AS x FROM orders) d';
   assert.deepEqual(lineage('n', derived).leaves, ['orders.k', 'orders.price']);
+});
+
+test('quoted relation parts remain distinct across model definitions, physical schemas and CTEs', () => {
+  const sources = {
+    '"raw"."orders.main"': 'SELECT a AS id FROM item_source',
+    'raw.orders.main': 'SELECT b AS id FROM table_source',
+  };
+  const sql =
+    'SELECT x.id AS item_id, y.id AS table_id FROM "raw"."orders.main" x CROSS JOIN raw.orders.main y';
+  assert.deepEqual([...findTables(sql)], ['raw."orders.main"', 'raw.orders.main']);
+  const outputs = lineage(null, sql, { sources });
+  assert.deepEqual(outputs.get('item_id').leaves, ['item_source.a']);
+  assert.deepEqual(outputs.get('table_id').leaves, ['table_source.b']);
+  const schema = { '"raw"."orders.main"': ['sku'], 'raw.orders.main': ['price'] };
+  assert.deepEqual([...lineage(null, 'SELECT * FROM raw."orders.main"', { schema }).keys()], ['sku']);
+  const cte = 'WITH "orders.main" AS (SELECT sku FROM products) SELECT sku FROM "orders.main"';
+  assert.deepEqual(lineage('sku', cte, { sources: { '"orders.main"': 'SELECT k FROM other' } }).leaves, [
+    'products.sku',
+  ]);
+});
+
+test('model names follow the input dialect for quoting and case folding', () => {
+  for (const read of ['postgres', 'snowflake']) {
+    const options = { read, sources: { sales: 'SELECT id FROM folded', '"Sales"': 'SELECT id FROM mixed' } };
+    assert.deepEqual(lineage('id', 'SELECT id FROM "Sales"', options).leaves, ['mixed.id']);
+    assert.deepEqual(lineage('id', 'SELECT id FROM Sales', options).leaves, ['folded.id']);
+  }
+  for (const [read, name] of [
+    ['mysql', '`db`.`sales.q1`'],
+    ['tsql', '[db].[sales.q1]'],
+    ['bigquery', '`project.dataset.sales`'],
+    ['duckdb', '"db"."sales.""q1"'],
+  ]) {
+    const schema = { [name]: ['id'] };
+    assert.deepEqual([...lineage(null, 'SELECT * FROM ' + name, { read, schema }).keys()], ['id']);
+    const options = { read, sources: { [name]: 'SELECT key_col AS id FROM raw' } };
+    assert.deepEqual(lineage('id', 'SELECT id FROM ' + name, options).leaves, ['raw.key_col']);
+  }
+  assert.throws(
+    () =>
+      buildScope('SELECT * FROM sales', {
+        read: 'duckdb',
+        sources: { sales: 'SELECT 1', '"Sales"': 'SELECT 2' },
+      }),
+    /Ambiguous SQL source/,
+  );
+});
+
+test('shared models use one scope per definition and retain per-reference aliases', () => {
+  const sources = { s0: 'SELECT id FROM raw.inputs' };
+  for (let i = 1; i <= 16; i++) {
+    const prev = 's' + (i - 1);
+    sources['s' + i] = `SELECT a.x + b.y AS id FROM ${prev} a(x) CROSS JOIN ${prev} b(y)`;
+  }
+  const sql = 'SELECT id FROM s16';
+  const tree = buildScope(sql, { sources });
+  assert.equal(tree.scopes.length, 18);
+  assert.equal(tree.tables.length, 1);
+  const graph = lineage('id', sql, { sources });
+  assert.deepEqual(graph.leaves, ['raw.inputs.id']);
+  const [left, right] = graph.downstream[0].downstream;
+  assert.deepEqual([left.name, right.name], ['a.id', 'b.id']);
+  assert.equal(left.downstream[0], right.downstream[0]);
+  assert.throws(
+    () => buildScope(sql, { sources: { ...sources, s0: 'SELECT id FROM s16' } }),
+    /Circular SQL source/,
+  );
 });

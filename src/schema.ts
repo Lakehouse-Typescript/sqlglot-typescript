@@ -1,5 +1,8 @@
+import { reading, type ParseOptions } from './dialects.js';
 import { SchemaError } from './errors.js';
-import { Table } from './expressions.js';
+import type { Table } from './expressions.js';
+import { relationPath } from './relations.js';
+export { tableName } from './relations.js';
 
 export interface SchemaMapping {
   readonly [key: string]: string | readonly string[] | SchemaMapping;
@@ -8,14 +11,12 @@ export type Schema = MappingSchema | SchemaMapping;
 type Fields = ReadonlyMap<string, string>;
 const normalize = (name: string) => name.toLowerCase();
 
-export function tableName(table: Table): string {
-  return table.parts.map((part) => part.name).join('.');
-}
-
 /** Resolves fully qualified paths and unique suffixes, e.g. "orders" in "sales.orders". */
 export class MappingSchema {
   private readonly tables = new Map<string, Fields>();
-  constructor(mapping: SchemaMapping = {}) {
+  private readonly options: ParseOptions;
+  constructor(mapping: SchemaMapping = {}, options: ParseOptions = {}) {
+    this.options = { read: reading(options) };
     const add = (prefix: string, item: SchemaMapping | readonly string[]): void => {
       if (Array.isArray(item)) {
         this.addTable(prefix, item);
@@ -35,7 +36,7 @@ export class MappingSchema {
     add('', mapping);
   }
   addTable(name: string | Table, columns: Readonly<Record<string, string>> | readonly string[]): this {
-    const key = normalize(typeof name === 'string' ? name : tableName(name));
+    const key = normalize(relationPath(name, this.options));
     const fields = new Map<string, string>(
       Array.isArray(columns) ? columns.map((s) => [s, 'UNKNOWN']) : Object.entries(columns),
     );
@@ -46,7 +47,10 @@ export class MappingSchema {
     return !this.tables.size;
   }
   get(name: string | Table): Fields | undefined {
-    const path = normalize(typeof name === 'string' ? name : tableName(name));
+    if (this.empty) {
+      return;
+    }
+    const path = normalize(relationPath(name, this.options));
     const exact = this.tables.get(path);
     if (exact) return exact;
     const matches = [...this.tables.keys()].filter((k) => k.endsWith('.' + path) || path.endsWith('.' + k));
