@@ -1,8 +1,8 @@
-import * as e from './expressions.js';
-import { outputName, projections, unionKey } from './projections.js';
-import type { Schema } from './schema.js';
-import { buildScope, type Scope } from './scope.js';
-import { annotateScopeTypes } from './types.js';
+import * as e from '../expressions.js';
+import { outputName, projections, unionKey } from '../analysis/projections.js';
+import type { Schema } from '../schema.js';
+import { buildScope, type Scope } from '../analysis/scope.js';
+import { annotateScopeTypes } from '../types.js';
 
 export function isMultiset(query: e.Query): boolean {
   return (query instanceof e.Intersect || query instanceof e.Except) && query.args.distinct === false;

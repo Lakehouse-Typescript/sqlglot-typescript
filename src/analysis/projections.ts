@@ -1,4 +1,4 @@
-import * as e from './expressions.js';
+import * as e from '../expressions.js';
 import { key, type Binding, type Scope } from './scope.js';
 
 export interface Projection {

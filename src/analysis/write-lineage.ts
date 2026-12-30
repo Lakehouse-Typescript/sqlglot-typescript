@@ -1,8 +1,8 @@
-import * as e from './expressions.js';
-import { reading } from './dialects.js';
-import { OptimizeError } from './errors.js';
+import * as e from '../expressions.js';
+import { reading } from '../dialects.js';
+import { OptimizeError } from '../errors.js';
 import { projections, type Projection } from './projections.js';
-import { MappingSchema } from './schema.js';
+import { MappingSchema } from '../schema.js';
 import { buildScope, key, type AnalysisOptions, type Scope, type ScopeTree } from './scope.js';
 
 export interface WriteColumn {

@@ -72,10 +72,14 @@
     "format:check": "prettier --check src scripts test/*.mjs examples",
     "example": "npm run build && node examples/orders.mjs",
     "test:duckdb-sqlite": "npm run build && node scripts/duckdb-sqlite.mjs",
-    "test:engines": "npm run build && node scripts/engines.mjs"
+    "test:engines": "npm run build && node scripts/engines.mjs",
+    "lint": "node scripts/lint.mjs",
+    "lint:folders": "node scripts/lint.mjs --folders",
+    "lint:code": "oxlint . --disable-nested-config --format unix"
   },
   "devDependencies": {
     "@types/node": ">=22.15.0",
+    "oxlint": ">=1.95.0",
     "prettier": ">=3.0.0",
     "typescript": ">=5.5.0"
   }

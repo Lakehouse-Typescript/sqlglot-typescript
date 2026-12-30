@@ -1,10 +1,10 @@
-import * as e from './expressions.js';
-import { type ParseOptions } from './dialects.js';
-import { OptimizeError } from './errors.js';
-import { inputColumn } from './lambda.js';
+import * as e from '../expressions.js';
+import { type ParseOptions } from '../dialects.js';
+import { OptimizeError } from '../errors.js';
+import { inputColumn } from '../lambda.js';
 import { projections, outputName, indexColumns, physicalColumn } from './projections.js';
-import { parseOne } from './parser.js';
-import { MappingSchema, tableName, type Schema } from './schema.js';
+import { parseOne } from '../parser.js';
+import { MappingSchema, tableName, type Schema } from '../schema.js';
 import { queryTargets } from './write-lineage.js';
 
 export interface AnalysisOptions extends ParseOptions {

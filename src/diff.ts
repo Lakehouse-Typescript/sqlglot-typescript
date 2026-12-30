@@ -1,5 +1,5 @@
 import { Expression, type Sql } from './expressions.js';
-import { expressionOf } from './scope.js';
+import { expressionOf } from './analysis/scope.js';
 import type { ParseOptions } from './dialects.js';
 
 export interface Edit {

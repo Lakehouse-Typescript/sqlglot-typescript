@@ -1,5 +1,5 @@
 import * as e from './expressions.js';
-import type { Scope } from './scope.js';
+import type { Scope } from './analysis/scope.js';
 
 const duckListFunctions = new Set([
   'APPLY',

@@ -1,7 +1,7 @@
-import * as e from './expressions.js';
-import { outputName, projections, unionKey } from './projections.js';
-import { buildScope, type Scope } from './scope.js';
-import type { Schema } from './schema.js';
+import * as e from '../expressions.js';
+import { outputName, projections, unionKey } from '../analysis/projections.js';
+import { buildScope, type Scope } from '../analysis/scope.js';
+import type { Schema } from '../schema.js';
 
 function fields(branch: Scope): Map<string, string> | undefined {
   const result = new Map<string, string>();

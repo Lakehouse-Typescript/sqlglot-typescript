@@ -1,9 +1,9 @@
 import * as e from './expressions.js';
 import { OptimizeError } from './errors.js';
-import { selectAliases } from './select-aliases.js';
+import { selectAliases } from './transforms/select-aliases.js';
 import { lambdaBinding } from './lambda.js';
-import { buildScope, expressionOf, key, type AnalysisOptions } from './scope.js';
-import { projections, sourceIdentifier } from './projections.js';
+import { buildScope, expressionOf, key, type AnalysisOptions } from './analysis/scope.js';
+import { projections, sourceIdentifier } from './analysis/projections.js';
 import { isPredicate } from './types.js';
 
 export interface OptimizeOptions extends AnalysisOptions {

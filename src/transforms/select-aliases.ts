@@ -1,8 +1,8 @@
-import * as e from './expressions.js';
-import { inputColumn } from './lambda.js';
-import { unionKey } from './projections.js';
-import { buildScope, key, localNodes, type Scope } from './scope.js';
-import type { Schema } from './schema.js';
+import * as e from '../expressions.js';
+import { inputColumn } from '../lambda.js';
+import { unionKey } from '../analysis/projections.js';
+import { buildScope, key, localNodes, type Scope } from '../analysis/scope.js';
+import type { Schema } from '../schema.js';
 
 /** DuckDB resolves input fields first, then the last explicit alias with this name. */
 export function selectAliases(scope: Scope): Map<e.Column, e.Alias> {

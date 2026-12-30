@@ -17,8 +17,8 @@ export function format(sql: string, options: TranspileOptions = {}): string {
   return transpile(sql, { pretty: true, ...options }).join(';\n');
 }
 export * from './schema.js';
-export * from './scope.js';
-export * from './lineage.js';
+export * from './analysis/scope.js';
+export * from './analysis/lineage.js';
 export * from './diff.js';
 export * from './optimizer.js';
 export * from './types.js';

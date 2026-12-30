@@ -2,7 +2,7 @@ import { DatabaseSync, type SQLInputValue, type SQLOutputValue, type StatementSy
 import type { ParseOptions } from './dialects.js';
 import { Identifier, Query, Table, toIdentifier, type Sql } from './expressions.js';
 import { UnsupportedError } from './errors.js';
-import { buildScope, expressionOf, key, type Scope } from './scope.js';
+import { buildScope, expressionOf, key, type Scope } from './analysis/scope.js';
 import { MappingSchema, tableName, type Schema } from './schema.js';
 import { tokenize } from './tokenizer.js';
 
