@@ -81,7 +81,7 @@ When translating from DuckDB, `/` uses a real numerator on SQLite. Use `NULLIF(d
 portable null result at zero. SQLite evaluates `//` translations using the stored operand types.
 Supply an integer schema for columns stored as integers. For the reverse translation, a schema
 helps identify integer division. SQLite zero divisors keep their null results in DuckDB. Set `unsupportedLevel: 'raise'` to catch ambiguous operand types,
-unsupported calendar units and wildcard modifiers that need column names.
+calendar units that need conversion and wildcard modifiers that need column names.
 
 ```ts
 const [sql] = transpile('SELECT region, SUM(cents) / SUM(qty) AS mean FROM orders GROUP BY ALL ORDER BY ALL', {
