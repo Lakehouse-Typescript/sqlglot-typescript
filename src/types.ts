@@ -45,7 +45,7 @@ function infer(node: e.Expression): string | undefined {
 }
 
 // Internally, null is an untyped SQL NULL. An unknown type still prevents a safe rewrite.
-type OutputType = string | null | undefined;
+export type OutputType = string | null | undefined;
 
 function mergeTypes(x: OutputType, y: OutputType): OutputType {
   if (x === null) return y;

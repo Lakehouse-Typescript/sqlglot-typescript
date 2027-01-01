@@ -4,7 +4,7 @@ Translate a SQL Server query to PostgreSQL, change which tables it reads or trac
 
 This independent TypeScript implementation of [SQLGlot](https://github.com/tobymao/sqlglot) ships as ES modules with zero runtime dependencies.
 
-Node.js 22.15+ · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/sqlglot-typescript/blob/main/FEATURES.md) · [Query transformations and CLI](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notices](NOTICE)
+Node.js 22.15+ · [Quick start](#quick-start) · [Install from source](#install-from-source) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/sqlglot-typescript/blob/main/FEATURES.md) · [Query transformations and CLI](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notices](NOTICE)
 
 ## Quick start
 
@@ -51,3 +51,15 @@ After `npm run build`, use `node dist/cli.js --help` for options or `node dist/c
 Run `node dist/cli.js --tables 'SELECT id FROM orders'` to print `["orders"]`. Use `--lineage id` when you need the input column behind the projection.
 
 [Edit a query](docs/usage.md#edit-a-query) · [CLI](docs/usage.md#command-line) · [API reference](docs/api.md) · [Compatibility](docs/compatibility.md) · [SQLGlot license](LICENSE-SQLGLOT)
+
+## Install from source
+
+From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `sqlglot-typescript` CLI.
+
+```sh
+npm install
+app=$(mktemp -d)
+npm pack --silent --pack-destination "$app"
+npm --prefix "$app" install "$app"/*.tgz
+"$app/node_modules/.bin/sqlglot-typescript" --version
+```

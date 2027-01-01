@@ -1,6 +1,6 @@
 import { OptimizeError } from '../errors.js';
 
-interface DbtNode {
+export interface DbtNode {
   readonly resource_type?: string;
   readonly language?: string;
   readonly compiled_code?: string | null;
