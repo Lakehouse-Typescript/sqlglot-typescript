@@ -1,5 +1,7 @@
 # Features
 
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Guide](docs/usage.md)
+
 | Workflow | Public entry points | Behavior |
 | --- | --- | --- |
 | Read SQL | `tokenize`, `parse`, `parseOne` | Multi-statement scripts, comments, Unicode positions, quoted identifiers, parameters and structured diagnostics |

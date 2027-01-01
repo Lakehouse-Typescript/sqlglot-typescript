@@ -52,9 +52,24 @@ Run `node dist/cli.js --tables 'SELECT id FROM orders'` to print `["orders"]`. U
 
 [Edit a query](docs/usage.md#edit-a-query) · [CLI](docs/usage.md#command-line) · [API reference](docs/api.md) · [Compatibility](docs/compatibility.md) · [SQLGlot license](LICENSE-SQLGLOT)
 
+## Run the example locally
+
+From the repository root, run `npm run demo` after installing dependencies to try the [local example](examples/orders.mjs). Inspect the translated query that groups revenue by customer.
+
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `sqlglot-typescript` CLI.
+### Run the local CLI
+
+After `npm install` and `npm run build` in the repository root, use these commands to see the options and version for `sqlglot-typescript`.
+
+```sh
+npm run --silent cli -- --help
+npm run --silent cli -- --version
+```
+
+### Test the npm archive
+
+Pack the checkout and install the archive in a temporary project. The final command prints the version of `sqlglot-typescript` from that project.
 
 ```sh
 npm install

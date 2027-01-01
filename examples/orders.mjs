@@ -1,3 +1,5 @@
+// Run `npm run demo` from the repository root.
+
 import { lineage, parseOne, transpile, exp } from 'sqlglot-typescript';
 
 const sql = `WITH lines AS (

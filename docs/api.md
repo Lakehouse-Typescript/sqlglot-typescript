@@ -1,5 +1,9 @@
 # API guide
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](usage.md)
+
+[Parsing and rendering](#parsing-and-rendering) · [Traversal and changes](#traversal-and-changes) · [Schema and lineage](#schema-and-lineage) · [Execution](#execution)
+
 Import core functions and types from `sqlglot-typescript`. Class constructors are available under `exp` and through `sqlglot-typescript/expressions`.
 
 ## Parsing and rendering

@@ -1,5 +1,9 @@
 # Compatibility and verification
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](usage.md)
+
+[Verification results](#verification-results) · [Sibling repository snapshot](#sibling-repository-snapshot) · [Repeat the checks locally](#repeat-the-checks-locally) · [Compare DuckDB and SQLite results](#compare-duckdb-and-sqlite-results)
+
 The reference for these checks is [SQLGlot at d6aef3e](https://github.com/tobymao/sqlglot/tree/d6aef3ee92b5dd4faf7e6f68ab02812c483a284b). The TypeScript implementation uses camelCase names, ES modules and its own class hierarchy. The default profile is generic SQL. A dialect profile selects quoting, lexical conventions and generation rules. Each check below measures a particular part of that behavior.
 
 ## Verification results
