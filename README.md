@@ -1,4 +1,4 @@
-# SQLGlot TypeScript
+# SQLGlot TypeScript - Translate SQL dialects and trace column lineage
 
 Translate a SQL Server query to PostgreSQL, change which tables it reads or trace a calculated column back to its inputs. You can edit the parsed syntax tree and turn it back into SQL.
 

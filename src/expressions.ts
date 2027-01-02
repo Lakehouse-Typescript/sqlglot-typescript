@@ -1,3 +1,5 @@
+import { walkTree, type Location, type Serialized } from './syntax-tree.js';
+export type { Location, Serialized } from './syntax-tree.js';
 import { generate } from './generator.js';
 import { parseOne } from './parser.js';
 import type { DialectInput, GenerateOptions } from './dialects.js';
@@ -6,18 +8,6 @@ export type Arg = Expression | readonly Expression[] | string | boolean | number
 export type Args = Record<string, Arg>;
 export type ExpressionClass<T extends Expression = Expression> = new (args?: Args) => T;
 export type Sql = Expression | string;
-export interface Serialized {
-  key: string;
-  args: Record<string, string | number | boolean | Serialized | Serialized[]>;
-  comments?: string[];
-}
-export interface Location {
-  start: number;
-  end: number;
-  line: number;
-  col: number;
-}
-
 /** Each child belongs to a single parent. Use set or replace when editing a tree. */
 export class Expression {
   readonly args: Args = Object.create(null);
@@ -145,20 +135,8 @@ export class Expression {
       else if (Array.isArray(child)) yield* child;
     }
   }
-  *walk(bfs = true, prune?: (node: Expression) => boolean): IterableIterator<Expression> {
-    const pending: Expression[] = [this];
-    let head = 0;
-    while (head < pending.length) {
-      const node = bfs ? pending[head++]! : pending.pop()!;
-      yield node;
-      if (prune?.(node)) continue;
-      if (bfs) {
-        for (const child of node.iterExpressions()) pending.push(child);
-      } else {
-        const children = Array.from(node.iterExpressions());
-        for (let i = children.length - 1; i >= 0; i--) pending.push(children[i]!);
-      }
-    }
+  walk(bfs = true, prune?: (node: Expression) => boolean): IterableIterator<Expression> {
+    return walkTree<Expression>(this, bfs, prune);
   }
   findAll<T extends Expression>(kind: ExpressionClass<T>): T[] {
     const found: T[] = [];

@@ -2,12 +2,151 @@ import { parse } from './parser.js';
 import { generate } from './generator.js';
 import type { TranspileOptions } from './dialects.js';
 export * as exp from './expressions.js';
-export * from './expressions.js';
-export * from './dialects.js';
-export * from './errors.js';
-export * from './tokenizer.js';
-export * from './parser.js';
-export * from './generator.js';
+export {
+  Add,
+  AggFunc,
+  alias,
+  Alias,
+  Alter,
+  and,
+  And,
+  Anonymous,
+  Array,
+  ArrayExpr,
+  Avg,
+  Between,
+  Binary,
+  Block,
+  Boolean,
+  BooleanLiteral,
+  Bracket,
+  Case,
+  cast,
+  Cast,
+  Coalesce,
+  column,
+  Column,
+  ColumnDef,
+  Command,
+  convert,
+  Count,
+  Create,
+  CTE,
+  DataType,
+  Delete,
+  Div,
+  Dot,
+  Drop,
+  EQ,
+  Except,
+  Exists,
+  Expression,
+  Fetch,
+  Filter,
+  from,
+  From,
+  func,
+  Func,
+  Group,
+  GT,
+  GTE,
+  Having,
+  Identifier,
+  If,
+  ILike,
+  In,
+  Insert,
+  Intersect,
+  Interval,
+  Is,
+  Join,
+  Lambda,
+  Lateral,
+  Like,
+  Limit,
+  Literal,
+  LT,
+  LTE,
+  Max,
+  maybeParse,
+  Merge,
+  Min,
+  Mod,
+  Mul,
+  Neg,
+  NEQ,
+  not,
+  Not,
+  Null,
+  Offset,
+  or,
+  Or,
+  Order,
+  Ordered,
+  Parameter,
+  Paren,
+  Pivot,
+  Placeholder,
+  Qualify,
+  Query,
+  RowNumber,
+  Sample,
+  select,
+  Select,
+  Slice,
+  Star,
+  Sub,
+  Subquery,
+  Sum,
+  table,
+  Table,
+  TableAlias,
+  toColumn,
+  toIdentifier,
+  toTable,
+  TryCast,
+  Tuple,
+  Unary,
+  Union,
+  Update,
+  Values,
+  Var,
+  Where,
+  Window,
+  WindowSpec,
+  With,
+  WithinGroup,
+  type Arg,
+  type Args,
+  type ExpressionClass,
+  type Location,
+  type Serialized,
+  type Sql,
+} from './expressions.js';
+export {
+  Dialect,
+  dialects,
+  reading,
+  type DialectInput,
+  type DialectName,
+  type GenerateOptions,
+  type ParseOptions,
+  type TranspileOptions,
+} from './dialects.js';
+export {
+  DialectError,
+  ErrorLevel,
+  OptimizeError,
+  ParseError,
+  SchemaError,
+  SqlglotError,
+  TokenError,
+  UnsupportedError,
+  type Diagnostic,
+} from './errors.js';
+export { tokenize, Tokenizer, type Token, type TokenKind } from './tokenizer.js';
+export { parse, parseOne, Parser } from './parser.js';
+export { generate, Generator } from './generator.js';
 
 export function transpile(sql: string, options: TranspileOptions = {}): string[] {
   const write = options.write ?? (options.identity === false ? 'generic' : (options.read ?? options.dialect));
@@ -16,10 +155,26 @@ export function transpile(sql: string, options: TranspileOptions = {}): string[]
 export function format(sql: string, options: TranspileOptions = {}): string {
   return transpile(sql, { pretty: true, ...options }).join(';\n');
 }
-export * from './schema.js';
-export * from './analysis/scope.js';
-export * from './analysis/lineage.js';
-export * from './analysis/dbt.js';
-export * from './diff.js';
-export * from './optimizer.js';
-export * from './types.js';
+export { MappingSchema, tableName, type Schema, type SchemaMapping } from './schema.js';
+export {
+  buildScope,
+  expressionOf,
+  findTables,
+  key,
+  localNodes,
+  queryOf,
+  Scope,
+  type AnalysisOptions,
+  type Binding,
+  type ScopeTree,
+} from './analysis/scope.js';
+export { lineage, LineageNode } from './analysis/lineage.js';
+export { dbtQuery, type DbtManifestInput, type DbtNode } from './analysis/dbt.js';
+export { diff, type Edit } from './diff.js';
+export { optimize, qualify, simplify, type OptimizeOptions } from './optimizer.js';
+export {
+  annotateScopeTypes,
+  annotateTypes,
+  isPredicate,
+  type OutputType,
+} from './types.js';
