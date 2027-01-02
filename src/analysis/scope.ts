@@ -1,12 +1,13 @@
-import * as e from '../expressions.js';
-import { type ParseOptions } from '../dialects.js';
+import * as e from '../expression-nodes.js';
+import type { ParseOptions } from '../dialects.js';
 import { OptimizeError } from '../errors.js';
 import { inputColumn } from '../lambda.js';
 import { projections, outputName, indexColumns, physicalColumn } from './projections.js';
 import { parseOne } from '../parser.js';
 import { MappingSchema, tableName, type Schema } from '../schema.js';
 import { modelSources } from './models.js';
-import { queryTargets } from './write-lineage.js';
+import { key } from './identifiers.js';
+import { queryTargets } from './write-targets.js';
 
 export interface AnalysisOptions extends ParseOptions {
   schema?: Schema;
@@ -24,10 +25,6 @@ export interface Binding {
   unnest?: { inputs: Scope; call: e.Func; slots: e.Expression[] };
   physical?: string;
   physicalColumns?: string[];
-}
-
-export function key(name: string): string {
-  return name.toLowerCase();
 }
 
 export function queryOf(expr: e.Expression): e.Query {

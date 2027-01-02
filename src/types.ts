@@ -1,7 +1,8 @@
-import * as e from './expressions.js';
+import { key, unionKey } from './analysis/identifiers.js';
+import * as e from './expression-nodes.js';
 import { selectAliases } from './transforms/select-aliases.js';
-import { indexColumns, physicalColumn, projections, unionKey } from './analysis/projections.js';
-import { buildScope, expressionOf, key, localNodes, type AnalysisOptions, type Scope } from './analysis/scope.js';
+import { indexColumns, physicalColumn, projections } from './analysis/projections.js';
+import { buildScope, expressionOf, localNodes, type AnalysisOptions, type Scope } from './analysis/scope.js';
 
 export function isPredicate(node: e.Expression): boolean {
   return (

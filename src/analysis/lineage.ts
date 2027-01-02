@@ -1,18 +1,13 @@
-import * as e from '../expressions.js';
-import {
-  indexColumns,
-  outputName,
-  physicalColumn,
-  projections,
-  unionKey,
-  usesByName,
-} from './projections.js';
+import { key, unionKey } from './identifiers.js';
+import * as e from '../expression-nodes.js';
+import { indexColumns, outputName, physicalColumn, projections, usesByName } from './projections.js';
 import { OptimizeError } from '../errors.js';
 import { selectAliases } from '../transforms/select-aliases.js';
 import { inputColumn } from '../lambda.js';
 import { parseOne } from '../parser.js';
-import { queryTargets, writeColumns, type WriteColumn } from './write-lineage.js';
-import { buildScope, key, localNodes, Scope, type AnalysisOptions, type Binding } from './scope.js';
+import { queryTargets } from './write-targets.js';
+import { writeColumns, type WriteColumn } from './write-lineage.js';
+import { buildScope, localNodes, type Scope, type AnalysisOptions, type Binding } from './scope.js';
 
 export class LineageNode {
   readonly downstream: LineageNode[] = [];

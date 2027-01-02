@@ -1,7 +1,8 @@
-import * as e from '../expressions.js';
+import { key } from '../analysis/identifiers.js';
+import * as e from '../expression-nodes.js';
 import { sourceIdentifier } from '../analysis/projections.js';
 import type { Schema } from '../schema.js';
-import { buildScope, key, localNodes, type Binding, type Scope } from '../analysis/scope.js';
+import { buildScope, localNodes, type Binding, type Scope } from '../analysis/scope.js';
 
 function qualifier(source: Binding) {
   const relation = source.relation;

@@ -156,11 +156,11 @@ export function format(sql: string, options: TranspileOptions = {}): string {
   return transpile(sql, { pretty: true, ...options }).join(';\n');
 }
 export { MappingSchema, tableName, type Schema, type SchemaMapping } from './schema.js';
+export { key } from './analysis/identifiers.js';
 export {
   buildScope,
   expressionOf,
   findTables,
-  key,
   localNodes,
   queryOf,
   Scope,
@@ -172,9 +172,4 @@ export { lineage, LineageNode } from './analysis/lineage.js';
 export { dbtQuery, type DbtManifestInput, type DbtNode } from './analysis/dbt.js';
 export { diff, type Edit } from './diff.js';
 export { optimize, qualify, simplify, type OptimizeOptions } from './optimizer.js';
-export {
-  annotateScopeTypes,
-  annotateTypes,
-  isPredicate,
-  type OutputType,
-} from './types.js';
+export { annotateScopeTypes, annotateTypes, isPredicate, type OutputType } from './types.js';

@@ -1,5 +1,6 @@
-import * as e from '../expressions.js';
-import { key, type Binding, type Scope } from './scope.js';
+import * as e from '../expression-nodes.js';
+import type { Binding, Scope } from './scope.js';
+import { key, unionKey } from './identifiers.js';
 
 export interface Projection {
   expression: e.Expression;
@@ -22,11 +23,6 @@ export function indexColumns(names: string[], normalize = key): Map<string, numb
     indices.set(field, indices.has(field) ? -1 : i);
   });
   return indices;
-}
-
-// DuckDB and SQLite fold ASCII letters in identifiers, including quoted ones.
-export function unionKey(name: string): string {
-  return name.replace(/[A-Z]+/g, (s) => s.toLowerCase());
 }
 
 export function usesByName(query: e.Query): boolean {

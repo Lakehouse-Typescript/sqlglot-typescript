@@ -1,6 +1,6 @@
 import { reading, type ParseOptions } from './dialects.js';
 import { OptimizeError } from './errors.js';
-import { Identifier, Table } from './expressions.js';
+import { Identifier, Table } from './expression-nodes.js';
 import { parseOne } from './parser.js';
 
 /** Preserve the boundary between raw."orders.main" and raw.orders.main in paths. */

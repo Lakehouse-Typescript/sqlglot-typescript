@@ -1,6 +1,6 @@
 import { reading, type ParseOptions } from '../dialects.js';
 import { OptimizeError } from '../errors.js';
-import { Identifier, type Table, type Sql } from '../expressions.js';
+import { Identifier, type Table, type Sql } from '../expression-nodes.js';
 import { quotedTable } from '../relations.js';
 
 /** Resolve identifiers one part at a time. A quoted dot belongs to the name. */

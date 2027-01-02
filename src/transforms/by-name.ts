@@ -1,5 +1,6 @@
-import * as e from '../expressions.js';
-import { outputName, projections, unionKey } from '../analysis/projections.js';
+import { unionKey } from '../analysis/identifiers.js';
+import * as e from '../expression-nodes.js';
+import { outputName, projections } from '../analysis/projections.js';
 import { buildScope, type Scope } from '../analysis/scope.js';
 import type { Schema } from '../schema.js';
 

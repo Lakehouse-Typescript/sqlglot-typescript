@@ -1,8 +1,9 @@
+import { key } from './analysis/identifiers.js';
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue, type StatementSync } from 'node:sqlite';
 import type { ParseOptions } from './dialects.js';
 import { Identifier, Query, Table, toIdentifier, type Sql } from './expressions.js';
 import { UnsupportedError } from './errors.js';
-import { buildScope, expressionOf, key, type Scope } from './analysis/scope.js';
+import { buildScope, expressionOf, type Scope } from './analysis/scope.js';
 import { MappingSchema, type Schema } from './schema.js';
 import { quotedTable, tableName } from './relations.js';
 import { tokenize } from './tokenizer.js';

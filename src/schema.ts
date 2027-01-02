@@ -1,6 +1,6 @@
 import { reading, type ParseOptions } from './dialects.js';
 import { SchemaError } from './errors.js';
-import type { Table } from './expressions.js';
+import type { Table } from './expression-nodes.js';
 import { relationPath } from './relations.js';
 export { tableName } from './relations.js';
 

@@ -1,5 +1,5 @@
-import * as e from '../expressions.js';
-import { unionKey } from '../analysis/projections.js';
+import { unionKey } from '../analysis/identifiers.js';
+import * as e from '../expression-nodes.js';
 
 /** Rank the projected rows, after grouping and QUALIFY, and paginate only the surviving rows. */
 export function eliminateDistinctOn(

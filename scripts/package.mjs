@@ -41,6 +41,29 @@ try {
     'main.ts',
   ]);
   run(process.execPath, ['main.js']);
+  // Each subpath must work before the main entry has run in this process.
+  run(process.execPath, [
+    '--input-type=module',
+    '-e',
+    `
+      import assert from 'node:assert/strict';
+      import { Expression, select } from 'sqlglot-typescript/expressions';
+      const query = select('id').from('orders').where('id > 0');
+      assert.equal(query.sql(), 'SELECT id FROM orders WHERE id > 0');
+      const { parseOne, exp } = await import('sqlglot-typescript');
+      assert.equal(Expression, exp.Expression);
+      assert.ok(parseOne(query.sql()) instanceof Expression);
+    `,
+  ]);
+  run(process.execPath, [
+    '--input-type=module',
+    '-e',
+    `
+      import assert from 'node:assert/strict';
+      import { execute } from 'sqlglot-typescript/executor';
+      assert.deepEqual(execute('SELECT 1 AS n'), [{ n: 1 }]);
+    `,
+  ]);
   assert.equal(
     run(join(cwd, 'node_modules/.bin/sqlglot-typescript'), [
       '-r',

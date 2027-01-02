@@ -1,4 +1,4 @@
-import * as e from './expressions.js';
+import * as e from './expression-nodes.js';
 import { isPredicate } from './types.js';
 
 type Report = (message: string) => void;

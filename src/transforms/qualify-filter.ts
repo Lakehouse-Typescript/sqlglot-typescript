@@ -1,5 +1,6 @@
-import * as e from '../expressions.js';
-import { key, localNodes } from '../analysis/scope.js';
+import { key } from '../analysis/identifiers.js';
+import * as e from '../expression-nodes.js';
+import { localNodes } from '../analysis/scope.js';
 
 /** Evaluate window expressions before filtering. DISTINCT, sorting and pagination stay outside. */
 export function eliminateQualify(source: e.Select, warn: (reason: string) => void): e.Select {

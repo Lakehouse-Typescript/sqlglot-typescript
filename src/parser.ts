@@ -1,4 +1,4 @@
-import * as e from './expressions.js';
+import * as e from './expression-nodes.js';
 import { Dialect, reading, type DialectInput, type ParseOptions } from './dialects.js';
 import { ParseError } from './errors.js';
 import { tokenize, type Token } from './tokenizer.js';

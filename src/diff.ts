@@ -1,4 +1,4 @@
-import { Expression, type Sql } from './expressions.js';
+import { Expression, type Sql } from './expression-nodes.js';
 import { expressionOf } from './analysis/scope.js';
 import type { ParseOptions } from './dialects.js';
 

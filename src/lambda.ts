@@ -1,4 +1,4 @@
-import * as e from './expressions.js';
+import * as e from './expression-nodes.js';
 import type { Scope } from './analysis/scope.js';
 
 const duckListFunctions = new Set([

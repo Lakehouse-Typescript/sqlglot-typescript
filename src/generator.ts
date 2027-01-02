@@ -1,4 +1,4 @@
-import * as e from './expressions.js';
+import * as e from './expression-nodes.js';
 import { Dialect, type DialectInput, type GenerateOptions } from './dialects.js';
 import { UnsupportedError } from './errors.js';
 import { precedence, binaryNames } from './operators.js';
